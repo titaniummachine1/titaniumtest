@@ -375,6 +375,7 @@ pub fn run_data(args: &[String]) -> ExitCode {
         Some("diff") => crate::gamedata::run_diff(args),
         Some("patch") => crate::gamedata::run_patch(args),
         Some("proof-upgrade") => crate::gamedata::run_proof_upgrade(args),
+        Some("ltc-merge") => crate::gamedata::run_ltc_merge(args),
         Some("proof-check") => crate::gamedata::run_proof_check(args),
         Some("chain-audit") => crate::gamedata::run_chain_audit(args),
         Some("pack-games") => crate::gamedata::run_pack_games(args),
@@ -386,7 +387,7 @@ pub fn run_data(args: &[String]) -> ExitCode {
         Some("bestmove") => crate::gamedata::run_bestmove(args),
         Some("stitch") => crate::gamedata::run_stitch(args),
         _ => {
-            eprintln!("usage: ti data <pack|sample|mix|stats|check-targets|check-leak|chains|lambda|chain-audit|pack-games|games-stat|games-tdat|bestmove> ...");
+            eprintln!("usage: ti data <pack|sample|mix|stats|check-targets|check-leak|chains|lambda|chain-audit|pack-games|games-stat|games-tdat|ltc-merge|bestmove> ...");
             ExitCode::FAILURE
         }
     }

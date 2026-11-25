@@ -25,7 +25,7 @@
 //! File layout `.chains`: "TCHN", u32 version = 1, u64 rows, u64 runs, then per run: start row u32, length u16,
 //!   convention u8 (0 = occ0 is the side to move, 1 = occ0 is colour 0 and `stm` names the mover), 0 u8.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
 use std::io::{BufReader, BufWriter, Read, Write};
@@ -3545,6 +3545,199 @@ pub fn run_patch(args: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("data patch: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// D1695 (user order 2026-11-25): `ti data ltc-merge` — the separate merge step `ti ltc` documents (D1618).
+/// `--labels F.tsv` = `ti ltc` output. Every base row whose side-to-move-first position (`pos_key(occ0, occ1, 0)`, the
+/// same join `ti keyjoin` uses) carries a label gets cp = the LTC score and relabel_src = 5 (= LTC). cp5k, proof_kind,
+/// outcome, wsum, p3, zx and stm are NEVER touched (cp5k already holds the 5k/15k label of every row: `ti data stats`).
+/// Rows that are proven (proof_kind != 0, or |cp| >= 98000) are skipped, and mate labels (|score| >= 98000, the proof
+/// sentinel) are never used as cp. The held-out tail file is read first: any label position inside it aborts the run
+/// before anything is written (the D1695 guard). Output is a TDIF diff for `ti data patch` (diffs only, LAWS D1).
+/// `--limit N` uses the first N label lines (dry runs); `--dry-run` writes no diff.
+pub fn run_ltc_merge(args: &[String]) -> ExitCode {
+    const LTC_SRC: u8 = 5;
+    const PROVEN: f32 = 98_000.0;
+    let f = crate::flag_str;
+    let (Some(base), Some(labels), Some(tail)) = (f(args, "--base"), f(args, "--labels"), f(args, "--tail")) else {
+        eprintln!("usage: ti data ltc-merge --base STEM --labels F.tsv --tail T.tdat (--out D.tdif | --dry-run) [--report STEM] [--limit N] [--expect-rows N]");
+        return ExitCode::FAILURE;
+    };
+    let out = f(args, "--out");
+    let dry = crate::has_flag(args, "--dry-run");
+    let report = f(args, "--report");
+    if !dry && out.is_none() {
+        eprintln!("data ltc-merge: --out D.tdif is required unless --dry-run");
+        return ExitCode::FAILURE;
+    }
+    let limit = crate::flag_u64(args, "--limit").unwrap_or(u64::MAX);
+    let expect_rows = crate::flag_u64(args, "--expect-rows");
+    let tdat = |s: &str| if s.ends_with(".tdat") { s.to_string() } else { format!("{s}.tdat") };
+    let r = || -> Result<String, String> {
+        let path = tdat(&base);
+        if let Some(o) = &out {
+            if std::path::Path::new(o).exists() {
+                return Err(format!("{o} already exists; refusing to overwrite"));
+            }
+        }
+        let (la, rows) = {
+            let l = fs::metadata(&path).map(|m| m.len()).map_err(|e| format!("{path}: {e}"))?;
+            if l % REC as u64 != 0 {
+                return Err(format!("{path}: size {l} is not a multiple of {REC}"));
+            }
+            (l, l / REC as u64)
+        };
+        if let Some(n) = expect_rows {
+            if rows != n {
+                return Err(format!("{path}: {rows} rows, expected {n}; refusing (wrong base)"));
+            }
+        }
+        // labels -> one score per position key; mate scores (the |cp| >= 98000 proof sentinel) are never labels
+        let txt = fs::read_to_string(&labels).map_err(|e| format!("{labels}: {e}"))?;
+        let mut map: HashMap<u64, i32> = HashMap::new();
+        let (mut n_lines, mut n_mate, mut n_dup, mut n_bad) = (0u64, 0u64, 0u64, 0u64);
+        for line in txt.lines().skip(1).take(limit.min(usize::MAX as u64) as usize) {
+            n_lines += 1;
+            let c: Vec<&str> = line.split('\t').collect();
+            if c.len() < 7 {
+                n_bad += 1;
+                continue;
+            }
+            let (Some(o0), Some(o1), Ok(sc)) = (
+                u64::from_str_radix(c[2], 16).ok(),
+                u64::from_str_radix(c[3], 16).ok(),
+                c[6].parse::<i32>(),
+            ) else {
+                n_bad += 1;
+                continue;
+            };
+            if sc.unsigned_abs() >= PROVEN as u32 {
+                n_mate += 1;
+                continue;
+            }
+            match map.entry(pos_key(o0, o1, 0)) {
+                std::collections::hash_map::Entry::Vacant(e) => {
+                    e.insert(sc);
+                }
+                std::collections::hash_map::Entry::Occupied(mut e) => {
+                    n_dup += 1;
+                    if sc.abs() > e.get().abs() {
+                        *e.get_mut() = sc;
+                    }
+                }
+            }
+        }
+        // D1695 guard: no usable label position may exist inside the held-out tail
+        let tb = fs::read(tdat(&tail)).map_err(|e| format!("{}: {e}", tdat(&tail)))?;
+        if tb.len() % REC != 0 {
+            return Err(format!("{}: size {} is not a multiple of {REC}", tdat(&tail), tb.len()));
+        }
+        let ntail = (tb.len() / REC) as u64;
+        let mut tailset: HashSet<u64> = HashSet::with_capacity(ntail as usize);
+        for c in tb.chunks_exact(REC) {
+            tailset.insert(pos_key(u64::from_le_bytes(c[0..8].try_into().unwrap()), u64::from_le_bytes(c[8..16].try_into().unwrap()), 0));
+        }
+        let tail_hits = map.keys().filter(|k| tailset.contains(k)).count();
+        if tail_hits > 0 {
+            return Err(format!("{tail_hits} of {} usable label positions are in the held-out tail {}; refusing (nothing written)", map.len(), tdat(&tail)));
+        }
+        // base scan: cp -> LTC score, relabel_src -> 5; every other byte stays, so cp5k / proof_kind / outcome survive
+        let mut rd = BufReader::with_capacity(1 << 22, File::open(&path).map_err(|e| format!("{path}: {e}"))?);
+        let mut buf = vec![0u8; REC * 65536];
+        let mut body: Vec<u8> = Vec::new();
+        let (mut ha, mut hb) = (0xcbf2_9ce4_8422_2325u64, 0xcbf2_9ce4_8422_2325u64);
+        let (mut matched, mut relabelled, mut unchanged, mut skipped_pk, mut skipped_cp, mut dbig) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        let mut dsum = 0f64;
+        let mut row = 0u64;
+        while row < rows {
+            let n = ((rows - row) as usize).min(65536);
+            rd.read_exact(&mut buf[..n * REC]).map_err(|e| e.to_string())?;
+            ha = fnv_step(ha, &buf[..n * REC]);
+            for i in 0..n {
+                let x = &mut buf[i * REC..(i + 1) * REC];
+                let k = pos_key(u64::from_le_bytes(x[0..8].try_into().unwrap()), u64::from_le_bytes(x[8..16].try_into().unwrap()), 0);
+                let Some(&sc) = map.get(&k) else { continue };
+                matched += 1;
+                let old = f32::from_le_bytes(x[20..24].try_into().unwrap());
+                if x[42] != 0 {
+                    skipped_pk += 1;
+                    continue;
+                }
+                if old.abs() >= PROVEN {
+                    skipped_cp += 1;
+                    continue;
+                }
+                let new = sc as f32;
+                if old.to_bits() == new.to_bits() && x[43] == LTC_SRC {
+                    unchanged += 1;
+                    continue;
+                }
+                let mut mask = 0u16;
+                if old.to_bits() != new.to_bits() {
+                    mask |= 1 << 5; // bytes 20..24 = cp
+                }
+                if x[43] != LTC_SRC {
+                    mask |= 1 << 10; // bytes 40..44 = stm / teacher_kind / proof_kind / relabel_src
+                }
+                x[20..24].copy_from_slice(&new.to_le_bytes());
+                x[43] = LTC_SRC;
+                body.extend_from_slice(&(row + i as u64).to_le_bytes()[..4]);
+                body.extend_from_slice(&mask.to_le_bytes());
+                for w in 0..WORDS {
+                    if mask & (1 << w) != 0 {
+                        body.extend_from_slice(&x[w * 4..w * 4 + 4]);
+                    }
+                }
+                dsum += (new - old).abs() as f64;
+                if (new - old).abs() >= 500.0 {
+                    dbig += 1;
+                }
+                relabelled += 1;
+            }
+            hb = fnv_step(hb, &buf[..n * REC]);
+            row += n as u64;
+        }
+        if let Some(o) = &out {
+            if !dry {
+                let tmp = format!("{o}.tmp");
+                let mut w = BufWriter::with_capacity(1 << 22, File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?);
+                w.write_all(TDIF_MAGIC).map_err(|e| e.to_string())?;
+                for v in [1u32.to_le_bytes().to_vec(), rows.to_le_bytes().to_vec(), ha.to_le_bytes().to_vec(), hb.to_le_bytes().to_vec(), relabelled.to_le_bytes().to_vec()] {
+                    w.write_all(&v).map_err(|e| e.to_string())?;
+                }
+                w.write_all(&body).map_err(|e| e.to_string())?;
+                w.flush().map_err(|e| e.to_string())?;
+                drop(w);
+                fs::rename(&tmp, o).map_err(|e| e.to_string())?;
+            }
+        }
+        let mean = if relabelled == 0 { 0.0 } else { dsum / relabelled as f64 };
+        let s = format!(
+            "labels {labels}: {n_lines} lines ({n_mate} mate |score|>=98000 skipped, {n_dup} duplicate, {n_bad} unparsable) -> {} usable positions\n\
+             tail {}: {ntail} rows; usable label positions in the tail {tail_hits} (guard: must be 0)\n\
+             base {path} [fnv {ha:016X}] {rows} rows ({la} B); matched {matched}: relabelled {relabelled}, already LTC {unchanged}, \
+             skipped proof_kind!=0 {skipped_pk}, skipped |cp|>=98000 {skipped_cp}; |cp_new-cp_old| mean {mean:.1}, >=500 cp {dbig}\n\
+             {} {hb:016X} ({} rows)",
+            map.len(),
+            tdat(&tail),
+            if dry { "DRY RUN, nothing written, result fnv would be".to_string() } else { format!("diff {} {}, result fnv", out.as_deref().unwrap_or(""), if relabelled > 0 { "written" } else { "empty" }) },
+            relabelled
+        );
+        if let Some(rp) = &report {
+            fs::write(format!("{rp}.summary.txt"), format!("{s}\n")).map_err(|e| e.to_string())?;
+        }
+        Ok(s)
+    };
+    match r() {
+        Ok(s) => {
+            println!("data ltc-merge: {s}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("data ltc-merge: {e}");
             ExitCode::FAILURE
         }
     }
