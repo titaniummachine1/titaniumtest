@@ -148,7 +148,7 @@ pub fn write_fingerprint(path: &str) -> Result<(), String> {
     );
     for b in check_boards("gen-fingerprint")? {
         let mut se = Searcher::with_tt_bits(st.tt_bits);
-        let r = se.search(&b, &SearchLimits { time: None, max_nodes: None, max_depth: CHECK_DEPTH });
+        let r = se.search_bz(&b, &SearchLimits { time: None, max_nodes: None, max_depth: CHECK_DEPTH });
         txt.push_str(&format!("pos {} | {} | {}\n", b.to_ataxx_fen(), r.nodes, r.best.map(|m| format!("{m:?}")).unwrap_or_default()));
     }
     std::fs::write(path, txt).map_err(|e| format!("{path}: {e}"))
@@ -171,7 +171,7 @@ pub fn check_fingerprint(cmd: &str, path: &str) -> Result<EngineId, String> {
         let (Some(fen), Some(nodes), Some(best)) = (f.first(), f.get(1), f.get(2)) else { return Err(format!("{cmd}: fingerprint {path}: bad pos line")) };
         let b = Board::from_ataxx_fen(fen).ok_or_else(|| format!("{cmd}: fingerprint {path}: bad FEN {fen}"))?;
         let mut se = Searcher::with_tt_bits(ftt);
-        let r = se.search(&b, &SearchLimits { time: None, max_nodes: None, max_depth: CHECK_DEPTH });
+        let r = se.search_bz(&b, &SearchLimits { time: None, max_nodes: None, max_depth: CHECK_DEPTH });
         let mine = r.best.map(|m| format!("{m:?}")).unwrap_or_default();
         if nodes.trim().parse::<u64>().ok() != Some(r.nodes) || best.trim() != mine {
             return Err(format!(
@@ -199,7 +199,7 @@ pub fn require_main_engine(cmd: &str) -> Result<EngineId, String> {
     let boards = check_boards(cmd)?;
 
     let mut child = Command::new(&main.exe)
-        .args(["serve", "--tt-bits", &standard().tt_bits.to_string()])
+        .args(["serve", "--bz", "--tt-bits", &standard().tt_bits.to_string()])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
@@ -242,7 +242,7 @@ pub fn require_main_engine(cmd: &str) -> Result<EngineId, String> {
         let main_best = seen.last().and_then(|l| l.split_whitespace().nth(1)).unwrap_or("").to_string();
 
         let mut se = Searcher::with_tt_bits(standard().tt_bits);
-        let r = se.search(b, &SearchLimits { time: None, max_nodes: None, max_depth: CHECK_DEPTH });
+        let r = se.search_bz(b, &SearchLimits { time: None, max_nodes: None, max_depth: CHECK_DEPTH });
         let main_mv = b.parse_uai_move(&main_best);
         let mine_best = r.best.map(|m| format!("{m:?}")).unwrap_or_default();
         total += r.nodes;
