@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::fs::{self, File};
-use std::io::{BufReader, Read, Seek, SeekFrom};
+use std::io::{BufReader, Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -60,9 +60,37 @@ fn sig(x: f64) -> f64 {
     1.0 / (1.0 + (-x).exp())
 }
 
+fn erf_approx(x: f64) -> f64 {
+    let sign = if x < 0.0 { -1.0 } else { 1.0 };
+    let x = x.abs();
+    let t = 1.0 / (1.0 + 0.3275911 * x);
+    let y = 1.0
+        - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t + 0.254829592) * t)
+            * (-x * x).exp();
+    sign * y
+}
+
 #[inline(always)]
 fn sig_cp(cp: f32) -> f64 {
     sig((cp.clamp(-1500.0, 1500.0) / 400.0) as f64)
+}
+
+#[inline(always)]
+fn sig_cp_scale(cp: f32, scale: f64) -> f64 {
+    sig((cp.clamp(-1500.0, 1500.0) as f64) / scale)
+}
+
+#[inline(always)]
+fn interp_td(traces: &[f32; 4], lam: f64) -> f64 {
+    const KNOTS: [f64; 4] = [0.0, 0.50, 0.80, 0.95];
+    let l = lam.clamp(KNOTS[0], KNOTS[3]);
+    for i in 0..3 {
+        if l <= KNOTS[i + 1] {
+            let t = (l - KNOTS[i]) / (KNOTS[i + 1] - KNOTS[i]);
+            return (1.0 - t) * traces[i] as f64 + t * traces[i + 1] as f64;
+        }
+    }
+    traces[3] as f64
 }
 
 #[inline(always)]
@@ -805,14 +833,16 @@ fn rw_base_init() -> [f64; NB] {
     a
 }
 
+const NDIM: usize = 27;
+
 #[derive(Clone)]
 struct TrainSample {
     bk: u8,
     psqt_half: f32,
     h2: [f32; 32],
-    sig_cp: f32,
-    sig_cp5k: f32,
-    td_search: f32,
+    cp: f32,
+    cp5k: f32,
+    td_traces: [f32; 4],
     wdl_pool: f32,
     pool_n: f32,
     proven: i8,
@@ -823,59 +853,78 @@ struct TrainSample {
 #[derive(Clone)]
 struct Theta {
     w_res: [f64; NB],
+    td_alpha: [f64; 4],
+    td_lambda: f64,
+    cp_scale: f64,
     gamma_proof: f64,
     pool_trust: f64,
     proof_direct: f64,
-    td_alpha: f64,
     proof_blend: f64,
+    loss_pow: f64,
 }
 
 impl Theta {
     fn default_init() -> Self {
         Self {
             w_res: rw_base_init(),
+            td_alpha: [0.0; 4],
+            td_lambda: 0.70,
+            cp_scale: 400.0,
             gamma_proof: 0.90,
             pool_trust: 0.0,
             proof_direct: 0.0,
-            td_alpha: 0.0,
             proof_blend: 0.50,
+            loss_pow: 2.50,
         }
     }
     fn spsa_start() -> Self {
         Self {
             w_res: [
-                0.50, 0.55, 0.60, 0.55, 0.35, 0.35, 0.35, 0.35,
-                0.35, 0.30, 0.25, 0.20, 0.20, 0.20, 0.20, 0.25,
+                0.50, 0.55, 0.55, 0.50, 0.30, 0.30, 0.30, 0.30,
+                0.28, 0.25, 0.25, 0.22, 0.22, 0.20, 0.20, 0.25,
             ],
+            td_alpha: [0.20, 0.25, 0.20, 0.15],
+            td_lambda: 0.65,
+            cp_scale: 400.0,
             gamma_proof: 0.75,
-            pool_trust: 0.50,
-            proof_direct: 0.35,
-            td_alpha: 0.25,
+            pool_trust: 0.40,
+            proof_direct: 0.30,
             proof_blend: 0.60,
+            loss_pow: 2.50,
         }
     }
-    fn to_vec(&self) -> [f64; 21] {
-        let mut v = [0.0; 21];
+    fn to_vec(&self) -> [f64; NDIM] {
+        let mut v = [0.0; NDIM];
         v[..NB].copy_from_slice(&self.w_res);
-        v[16] = self.gamma_proof;
-        v[17] = self.pool_trust;
-        v[18] = self.proof_direct;
-        v[19] = self.td_alpha;
-        v[20] = self.proof_blend;
+        v[16..20].copy_from_slice(&self.td_alpha);
+        v[20] = self.td_lambda;
+        v[21] = self.cp_scale;
+        v[22] = self.gamma_proof;
+        v[23] = self.pool_trust;
+        v[24] = self.proof_direct;
+        v[25] = self.proof_blend;
+        v[26] = self.loss_pow;
         v
     }
-    fn from_vec(v: &[f64; 21]) -> Self {
+    fn from_vec(v: &[f64; NDIM]) -> Self {
         let mut w_res = [0.0; NB];
         for i in 0..NB {
             w_res[i] = v[i].clamp(0.0, 0.95);
         }
+        let mut td_alpha = [0.0; 4];
+        for i in 0..4 {
+            td_alpha[i] = v[16 + i].clamp(0.0, 0.85);
+        }
         Self {
             w_res,
-            gamma_proof: v[16].clamp(0.0, 0.98),
-            pool_trust: v[17].clamp(0.0, 2.0),
-            proof_direct: v[18].clamp(0.0, 1.0),
-            td_alpha: v[19].clamp(0.0, 0.85),
-            proof_blend: v[20].clamp(0.20, 1.0),
+            td_alpha,
+            td_lambda: v[20].clamp(0.0, 0.95),
+            cp_scale: v[21].clamp(200.0, 650.0),
+            gamma_proof: v[22].clamp(0.0, 0.98),
+            pool_trust: v[23].clamp(0.0, 2.0),
+            proof_direct: v[24].clamp(0.0, 1.0),
+            proof_blend: v[25].clamp(0.20, 1.0),
+            loss_pow: v[26].clamp(1.5, 3.2),
         }
     }
 }
@@ -883,10 +932,13 @@ impl Theta {
 #[inline(always)]
 fn compute_target(s: &TrainSample, th: &Theta) -> f64 {
     if s.proven >= 0 {
-        return (th.proof_blend * s.proven as f64 + (1.0 - th.proof_blend) * s.sig_cp5k as f64).clamp(0.0, 1.0);
+        return (th.proof_blend * s.proven as f64 + (1.0 - th.proof_blend) * sig_cp_scale(s.cp5k, th.cp_scale)).clamp(0.0, 1.0);
     }
     let bk = s.bk as usize;
-    let v_search = (1.0 - th.td_alpha) * s.sig_cp as f64 + th.td_alpha * s.td_search as f64;
+    let sc = sig_cp_scale(s.cp, th.cp_scale);
+    let td_s = interp_td(&s.td_traces, th.td_lambda);
+    let band = (bk / 4).min(3);
+    let v_search = (1.0 - th.td_alpha[band]) * sc + th.td_alpha[band] * td_s;
     let pw = if s.proof_dist > 0 {
         th.gamma_proof.powi(s.proof_dist as i32) / (1.0 + th.pool_trust * (s.pool_n as f64 - 1.0).max(0.0))
     } else {
@@ -901,12 +953,13 @@ fn compute_target(s: &TrainSample, th: &Theta) -> f64 {
 
 fn fit_head(raw_orig: &RawTnn, samples: &[TrainSample], bk_idx: &[Vec<usize>; NB], th: &Theta) -> RawTnn {
     let mut raw = raw_orig.clone();
+    let nb = raw.buckets;
     let l2 = raw.l2;
-    let pdim = l2 + 1;
+    let pdim = l2 + 2; // l2 out_w + 1 out_b + 1 alpha_bk (psqt_half multiplier)
     let mut new_out_w = raw.out_w.clone();
     let mut new_out_b = raw.out_b.clone();
 
-    let mut per_bk: Vec<(Vec<f64>, f64)> = vec![(Vec::new(), 0.0); NB];
+    let mut per_bk: Vec<(Vec<f64>, f64, f64)> = vec![(Vec::new(), 0.0, 1.0); NB];
     std::thread::scope(|s| {
         for (bk, slot) in per_bk.iter_mut().enumerate() {
             let idxs = &bk_idx[bk];
@@ -915,31 +968,37 @@ fn fit_head(raw_orig: &RawTnn, samples: &[TrainSample], bk_idx: &[Vec<usize>; NB
             s.spawn(move || {
                 let mut w: Vec<f64> = orig_w.iter().map(|&v| v as f64).collect();
                 w.push(orig_b as f64);
+                w.push(1.0);
                 if idxs.len() < 40 {
-                    *slot = (w[..l2].to_vec(), w[l2]);
+                    *slot = (w[..l2].to_vec(), w[l2], 1.0);
                     return;
                 }
                 let anchor = w.clone();
-                let reg = 25.0;
+                let reg = 5.0;
+                let reg_psqt = 20.0;
+                let q = th.loss_pow;
                 for _iter in 0..5 {
                     let mut a = vec![vec![0.0f64; pdim]; pdim];
                     let mut rhs = vec![0.0f64; pdim];
-                    for p in 0..pdim {
+                    for p in 0..=l2 {
                         a[p][p] = reg;
                         rhs[p] = reg * (anchor[p] - w[p]);
                     }
+                    a[l2 + 1][l2 + 1] = reg_psqt;
+                    rhs[l2 + 1] = reg_psqt * (1.0 - w[l2 + 1]);
                     for &si in idxs {
                         let sm = &samples[si];
                         let t = compute_target(sm, th);
-                        let mut y = sm.psqt_half as f64 + w[l2];
+                        let psqt_f = sm.psqt_half as f64;
+                        let mut y = w[l2] + w[l2 + 1] * psqt_f;
                         for k in 0..l2 {
                             y += w[k] * sm.h2[k] as f64;
                         }
                         let p = sig(y);
                         let g = p * (1.0 - p);
                         let e = t - p;
-                        // IRLS weights for 0.5 * |p - t|^2.5 minimization
-                        let wt = e.abs().max(1e-3).powf(0.5) * 1.25;
+                        // IRLS weights for 0.5 * |p - t|^q minimization
+                        let wt = e.abs().max(1e-3).powf(q - 2.0) * (0.5 * q);
                         let wg2 = wt * g * g;
                         let wge = wt * g * e;
                         for r in 0..l2 {
@@ -953,16 +1012,23 @@ fn fit_head(raw_orig: &RawTnn, samples: &[TrainSample], bk_idx: &[Vec<usize>; NB
                             }
                             a[r][l2] += wg2 * xr;
                             a[l2][r] += wg2 * xr;
+                            a[r][l2 + 1] += wg2 * xr * psqt_f;
+                            a[l2 + 1][r] += wg2 * xr * psqt_f;
                         }
                         rhs[l2] += wge;
                         a[l2][l2] += wg2;
+                        rhs[l2 + 1] += wge * psqt_f;
+                        a[l2][l2 + 1] += wg2 * psqt_f;
+                        a[l2 + 1][l2] += wg2 * psqt_f;
+                        a[l2 + 1][l2 + 1] += wg2 * psqt_f * psqt_f;
                     }
                     let dw = solve_linear(&mut a, &mut rhs);
-                    for p in 0..pdim {
+                    for p in 0..=l2 {
                         w[p] = (w[p] + dw[p]).clamp(-1.95, 1.95);
                     }
+                    w[l2 + 1] = (w[l2 + 1] + dw[l2 + 1]).clamp(0.4, 2.0);
                 }
-                *slot = (w[..l2].to_vec(), w[l2]);
+                *slot = (w[..l2].to_vec(), w[l2], w[l2 + 1]);
             });
         }
     });
@@ -975,29 +1041,57 @@ fn fit_head(raw_orig: &RawTnn, samples: &[TrainSample], bk_idx: &[Vec<usize>; NB
             new_out_w[bk * l2 + k] = per_bk[bk].0[k] as f32;
         }
         new_out_b[bk] = per_bk[bk].1 as f32;
+        let alpha_bk = per_bk[bk].2 as f32;
+        if (alpha_bk - 1.0).abs() > 1e-6 {
+            for fi in 0..raw.num_feats {
+                raw.psqt[fi * nb + bk] *= alpha_bk;
+            }
+        }
     }
     raw.out_w = new_out_w;
     raw.out_b = new_out_b;
     raw
 }
 
-/// D1271 Stage 2: Jointly SPSA-tune 16-bucket blend weights + proof decay + TD(lambda) + pool trust.
+/// D1271/D1625 Stage 2: Jointly SPSA-tune 16-bucket blend weights, 4-band TD(lambda), Texel scale, proof decay/blend,
+/// pool trust, and loss exponent directly against pure fixed-depth (or node-budget) alpha-beta Elo.
 pub fn run_spsa(args: &[String]) -> ExitCode {
     let t0 = Instant::now();
-    let net_path = arg(args, "--net").unwrap_or_else(|| "C:/gitProjects/titanium-ataxx/runs/nn_v14muon/nn_v14muon/best.tnn".into());
-    let train_raw = arg(args, "--train-raw").unwrap_or_else(|| "C:/gitProjects/titanium-ataxx/data/nnue/packed/train_v14h_a.tdat".into());
-    let chains_path = arg(args, "--chains").unwrap_or_else(|| "C:/gitProjects/titanium-ataxx/data/nnue/packed/train_v14.chains".into());
+    let net_path = arg(args, "--net").unwrap_or_else(|| "C:/gitProjects/titanium-ataxx/runs/nn_v18sf/nn_v18sf/best.tnn".into());
+    let train_raw = arg(args, "--train-raw").unwrap_or_else(|| "C:/gitProjects/titanium-ataxx/data/nnue/packed/train_v18h.tdat".into());
+    let chains_path = arg(args, "--chains").unwrap_or_else(|| "C:/gitProjects/titanium-ataxx/data/nnue/packed/train_v18.chains".into());
     let book_path = arg(args, "--book").unwrap_or_else(|| "C:/gitProjects/titanium-ataxx/data/nnue/book50k_std5k.txt".into());
-    let n_train: usize = arg(args, "--n-train").map_or(400_000, |v| v.parse().unwrap());
-    let iters: usize = arg(args, "--iters").map_or(30, |v| v.parse().unwrap());
+    let n_train: usize = arg(args, "--n-train").map_or(800_000, |v| v.parse().unwrap());
+    let iters: usize = arg(args, "--iters").map_or(60, |v| v.parse().unwrap());
     let pairs: usize = arg(args, "--pairs").map_or(160, |v| v.parse().unwrap());
-    let nodes: u64 = arg(args, "--nodes").map_or(2000, |v| v.parse().unwrap());
+    let depth_arg = arg(args, "--depth").map(|v| v.parse::<u32>().unwrap());
+    let nodes_arg = arg(args, "--nodes").map(|v| v.parse::<u64>().unwrap());
+    let (search_depth, search_nodes) = match (depth_arg, nodes_arg) {
+        (Some(d), _) if d > 0 => (d, 0u64),
+        (_, Some(n)) if n > 0 => (0u32, n),
+        _ => (2u32, 0u64),
+    };
     let val_pairs: usize = arg(args, "--val-pairs").map_or(400, |v| v.parse().unwrap());
-    let val_nodes: u64 = arg(args, "--val-nodes").map_or(5000, |v| v.parse().unwrap());
+    let val_depth_arg = arg(args, "--val-depth").map(|v| v.parse::<u32>().unwrap());
+    let val_nodes_arg = arg(args, "--val-nodes").map(|v| v.parse::<u64>().unwrap());
+    let (val_depth, val_nodes) = match (val_depth_arg, val_nodes_arg) {
+        (Some(d), _) if d > 0 => (d, 0u64),
+        (_, Some(n)) if n > 0 => (0u32, n),
+        _ => (3u32, 0u64),
+    };
+    let chk_every: usize = arg(args, "--chk-every").map_or(15, |v| v.parse().unwrap());
+    let ak_init: f64 = arg(args, "--ak").map_or(4.0, |v| v.parse().unwrap());
+    let c0_init: f64 = arg(args, "--c0").map_or(0.8, |v| v.parse().unwrap());
     let threads: usize = arg(args, "--threads").map_or(7, |v| v.parse().unwrap());
     let seed: u64 = arg(args, "--seed").map_or(42, |v| v.parse().unwrap());
-    let out_json = arg(args, "--out-json").unwrap_or_else(|| "C:/gitProjects/titanium-ataxx/logs/arch/d1272_spsa_blend_best.json".into());
-    let out_net = arg(args, "--out-net").unwrap_or_else(|| "C:/gitProjects/titanium-ataxx/nets/ablate/v14muon_spsa_head.tnn".into());
+    let out_json = arg(args, "--out-json").unwrap_or_else(|| "C:/gitProjects/titanium-ataxx/logs/arch/d1625_spsa_blend_v18.json".into());
+    let out_net = arg(args, "--out-net").unwrap_or_else(|| "C:/gitProjects/titanium-ataxx/nets/ablate/v18sf_spsa_head.tnn".into());
+    let out_base = arg(args, "--out-base").unwrap_or_else(|| "C:/gitProjects/titanium-ataxx/nets/ablate/v18sf_base_head.tnn".into());
+
+    let search_desc = if search_depth > 0 { format!("depth {search_depth}") } else { format!("{search_nodes} nodes/move") };
+    let val_desc = if val_depth > 0 { format!("depth {val_depth}") } else { format!("{val_nodes} nodes/move") };
+    println!("spsa-blend (NDIM={NDIM}): net={net_path} data={train_raw} train={search_desc} val={val_desc} iters={iters} pairs={pairs}");
+    let _ = std::io::stdout().flush();
 
     let raw_orig = RawTnn::load(&net_path).expect("load base raw net");
     assert!(&raw_orig.magic != b"TNN2" && raw_orig.l2 == 32 && raw_orig.buckets == NB, "spsa-blend expects TNN1/TNN3 with l2=32, buckets=16");
@@ -1027,9 +1121,9 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
         occ0: u64,
         occ1: u64,
         stm: u8,
-        sig_cp: f32,
-        sig_cp5k: f32,
-        td_search: f32,
+        cp: f32,
+        cp5k: f32,
+        td_traces: [f32; 4],
         own_wdl: f32,
         proven: i8,
         proof_v: f32,
@@ -1039,6 +1133,7 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
     let mut pending = Vec::with_capacity(n_train + 5000);
     let mut key_accum: HashMap<(u64, u64), (f64, f64)> = HashMap::new();
     let mut buf = vec![0u8; 4096 * REC];
+    const LAM_KNOTS: [f64; 4] = [0.0, 0.50, 0.80, 0.95];
 
     for ci in (0..valid_chains.len()).step_by(c_stride) {
         if pending.len() >= n_train {
@@ -1079,8 +1174,7 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
             }
         }
 
-        // Forward TD(lambda=0.7, H=32) search return from later plies (future_mix, gamedata.rs:281)
-        let lambda = 0.7f64;
+        // Forward TD(lambda) traces for lambda in [0.0, 0.50, 0.80, 0.95], horizon H=32
         for t in 0..clen {
             let r = &grows[t];
             if r.occ0 & r.occ1 != 0 {
@@ -1088,9 +1182,8 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
             }
             let pv_opt = proof_value(r);
             let sc = sig_cp(r.cp) as f32;
-            let sc5k = sig_cp(r.cp5k) as f32;
-            let mut sum = 0.0f64;
-            let mut coef = 1.0f64;
+            let mut sum = [0.0f64; 4];
+            let mut coef = [1.0f64; 4];
             for n in 1..=32.min(clen - 1 - t) {
                 let rn = &grows[t + n];
                 if rn.occ0 & rn.occ1 != 0 {
@@ -1102,14 +1195,24 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
                 };
                 let v = if n % 2 == 1 { 1.0 - vm } else { vm };
                 if is_p {
-                    sum += coef * v;
-                    coef = 0.0;
+                    for li in 0..4 {
+                        sum[li] += coef[li] * v;
+                        coef[li] = 0.0;
+                    }
                     break;
                 }
-                sum += coef * (1.0 - lambda) * v;
-                coef *= lambda;
+                for li in 0..4 {
+                    let lam = LAM_KNOTS[li];
+                    sum[li] += coef[li] * (1.0 - lam) * v;
+                    coef[li] *= lam;
+                }
             }
-            let td_s = if coef < 0.9999 { (sum / (1.0 - coef)) as f32 } else { sc };
+            let mut td_traces = [sc; 4];
+            for li in 0..4 {
+                if coef[li] < 0.9999 {
+                    td_traces[li] = (sum[li] / (1.0 - coef[li])) as f32;
+                }
+            }
             let proven = match pv_opt {
                 Some(v) if v >= 0.99 => 1,
                 Some(v) if v <= 0.01 => 0,
@@ -1126,9 +1229,9 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
                 occ0: r.occ0,
                 occ1: r.occ1,
                 stm: r.stm,
-                sig_cp: sc,
-                sig_cp5k: sc5k,
-                td_search: td_s,
+                cp: r.cp,
+                cp5k: r.cp5k,
+                td_traces,
                 own_wdl: if r.outcome.is_finite() { r.outcome.clamp(0.0, 1.0) } else { 0.5 },
                 proven,
                 proof_v: p_val[t],
@@ -1143,6 +1246,7 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
         key_accum.len(),
         train_raw
     );
+    let _ = std::io::stdout().flush();
 
     // Stream train_raw once to populate exact pooled multi-game WDL on sampled keys
     let mut f_all = BufReader::with_capacity(4 << 20, File::open(&train_raw).expect("open stream"));
@@ -1207,9 +1311,9 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
                         bk: bk as u8,
                         psqt_half,
                         h2,
-                        sig_cp: pr.sig_cp,
-                        sig_cp5k: pr.sig_cp5k,
-                        td_search: pr.td_search,
+                        cp: pr.cp,
+                        cp5k: pr.cp5k,
+                        td_traces: pr.td_traces,
                         wdl_pool,
                         pool_n,
                         proven: pr.proven,
@@ -1237,9 +1341,19 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
     }
 
     let mut bk_idx: [Vec<usize>; NB] = std::array::from_fn(|_| Vec::new());
+    let mut bk_proven = [0usize; NB];
     for (i, s) in samples.iter().enumerate() {
-        bk_idx[s.bk as usize].push(i);
+        let bk = s.bk as usize;
+        bk_idx[bk].push(i);
+        if s.proven >= 0 {
+            bk_proven[bk] += 1;
+        }
     }
+    let cnt_str: Vec<String> = (0..NB)
+        .map(|b| format!("{b}:{}({})", bk_idx[b].len(), bk_proven[b]))
+        .collect();
+    println!("spsa-blend: bucket counts total(proven) = [{}]", cnt_str.join(" "));
+    let _ = std::io::stdout().flush();
 
     let book_text = fs::read_to_string(&book_path).expect("read book");
     let all_books: Vec<Board> = book_text.lines().filter_map(|l| Board::from_str(l.trim())).collect();
@@ -1252,14 +1366,13 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
     fs::create_dir_all(&tmp_dir).expect("mkdir tmp");
     let p_plus = tmp_dir.join("plus.tnn").to_string_lossy().into_owned();
     let p_minus = tmp_dir.join("minus.tnn").to_string_lossy().into_owned();
-    let p_base = tmp_dir.join("base.tnn").to_string_lossy().into_owned();
     let p_chk = tmp_dir.join("chk.tnn").to_string_lossy().into_owned();
 
-    // D1275 `--match-a W0..W15,gamma,trust,dir,td,pbl [--match-b ...] [--book0 N]`: no SPSA, one A-vs-B match of two refit heads
+    // D1275 `--match-a W0..W15,td0..td3,lam,cp_scale,gamma,trust,dir,pbl,q [--match-b ...] [--book0 N]`
     if let Some(sa) = arg(args, "--match-a") {
         let parse = |s: &str| -> Theta {
             let v: Vec<f64> = s.split(',').map(|x| x.trim().parse::<f64>().expect("match theta number")).collect();
-            let a: [f64; 21] = v.as_slice().try_into().expect("--match-a/--match-b need 21 comma-separated numbers");
+            let a: [f64; NDIM] = v.as_slice().try_into().unwrap_or_else(|_| panic!("--match-a/--match-b need {NDIM} comma-separated numbers"));
             Theta::from_vec(&a)
         };
         let th_a = parse(&sa);
@@ -1270,35 +1383,142 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
         ra.save(&p_plus).expect("save A");
         rb.save(&p_minus).expect("save B");
         let (ea, eb) = (Ev::Net(Nnue::load(&p_plus).expect("load A")), Ev::Net(Nnue::load(&p_minus).expect("load B")));
-        let (sc, pn) = play_match(&ea, &eb, &all_books[b0..b0 + val_pairs], 0, val_nodes, threads);
+        let (sc, pn) = play_match(&ea, &eb, &all_books[b0..b0 + val_pairs], val_depth, val_nodes, threads);
         let elo = -400.0 * (1.0 / sc.clamp(1e-6, 1.0 - 1e-6) - 1.0).log10();
         println!("[match] A={sa}\n[match] B={}", arg(args, "--match-b").unwrap_or_else(|| "BASE_HEAD".into()));
-        println!("[match] A vs B @book0={b0} {val_pairs} pairs {val_nodes} nodes: {:.2}% | Elo {:+.1} | penta {:?}", 100.0 * sc, elo, pn);
+        println!("[match] A vs B @book0={b0} {val_pairs} pairs {val_desc}: {:.2}% | Elo {:+.1} | penta {:?}", 100.0 * sc, elo, pn);
         if args.iter().any(|a| a == "--vs-orig") {
             let eo = Ev::Net(Nnue::load(&net_path).expect("load orig"));
-            let (sc2, pn2) = play_match(&ea, &eo, &all_books[b0..b0 + val_pairs], 0, val_nodes, threads);
+            let (sc2, pn2) = play_match(&ea, &eo, &all_books[b0..b0 + val_pairs], val_depth, val_nodes, threads);
             let elo2 = -400.0 * (1.0 / sc2.clamp(1e-6, 1.0 - 1e-6) - 1.0).log10();
             println!("[match] A vs ORIG_NET: {:.2}% | Elo {:+.1} | penta {:?}", 100.0 * sc2, elo2, pn2);
         }
         let _ = fs::remove_dir_all(&tmp_dir);
         return ExitCode::SUCCESS;
     }
+
     let raw_base = fit_head(&raw_orig, &samples, &bk_idx, &Theta::default_init());
-    raw_base.save(&p_base).expect("save base head");
-    let ev_base = Ev::Net(Nnue::load(&p_base).expect("load base head"));
+    raw_base.save(&out_base).expect("save base head");
+    let ev_base = Ev::Net(Nnue::load(&out_base).expect("load base head"));
+    let ev_orig = Ev::Net(Nnue::load(&net_path).expect("load orig net"));
     let to_elo = |s: f64| -400.0 * (1.0 / s.clamp(1e-6, 1.0 - 1e-6) - 1.0).log10();
+
+    if let Some(sweep_path) = arg(args, "--sweep") {
+        let sweep_out = arg(args, "--sweep-out").expect("--sweep-out RESULTS.tsv required with --sweep");
+        let b0: usize = arg(args, "--book0").map_or(12_000, |v| v.parse().unwrap());
+        assert!(b0 + pairs <= all_books.len(), "book too short for --book0 {b0} + {pairs}");
+        let sweep_slice = &all_books[b0..b0 + pairs];
+        let run_dir = Path::new(&sweep_out).parent().map(|p| p.to_path_buf()).unwrap_or_else(|| ".".into());
+        let _ = fs::create_dir_all(&run_dir);
+        let _ = crate::stopctl::RUN_DIR.set(run_dir.clone());
+        let mut tsv_f = std::io::BufWriter::new(File::create(&sweep_out).expect("create --sweep-out"));
+        writeln!(tsv_f, "# name\tscore\telo\tci95\tlos\tpenta\tsec\tparams").unwrap();
+        let _ = tsv_f.flush();
+
+        let calc_stats = |mean: f64, penta: &[usize; 5]| -> (f64, f64, f64) {
+            let n = penta.iter().sum::<usize>() as f64;
+            let var = (0..5)
+                .map(|i| penta[i] as f64 * ((i as f64 * 0.25) - mean).powi(2))
+                .sum::<f64>()
+                / (n - 1.0).max(1.0);
+            let se = (var / n.max(1.0)).sqrt();
+            let elo = to_elo(mean);
+            let elo_lo = to_elo(mean - 1.96 * se);
+            let elo_hi = to_elo(mean + 1.96 * se);
+            let ci95 = 0.5 * (elo_hi - elo_lo);
+            let z = if se > 1e-12 { (mean - 0.5) / se } else { 0.0 };
+            let los = 100.0 * 0.5 * (1.0 + erf_approx(z / std::f64::consts::SQRT_2));
+            (elo, ci95, los)
+        };
+
+        let ts0 = Instant::now();
+        let (sc_o, pn_o) = play_match(&ev_orig, &ev_base, sweep_slice, search_depth, search_nodes, threads);
+        let (eo, cio, loso) = calc_stats(sc_o, &pn_o);
+        let dt_o = ts0.elapsed().as_secs_f64();
+        println!(
+            "[sweep] {:<22} | {:.2}% | Elo {:+5.1} +- {:4.1} | LOS {:5.1}% | penta {:?} ({:.1}s)",
+            "00_ORIG_NET", 100.0 * sc_o, eo, cio, loso, pn_o, dt_o
+        );
+        let _ = std::io::stdout().flush();
+        writeln!(tsv_f, "00_ORIG_NET\t{sc_o:.6}\t{eo:+.2}\t{cio:.2}\t{loso:.2}\t{pn_o:?}\t{dt_o:.1}\torig").unwrap();
+        let _ = tsv_f.flush();
+
+        let txt = fs::read_to_string(&sweep_path).expect("read --sweep");
+        let mut best_sc = -1.0f64;
+        let mut best_name = String::from("none");
+        for raw_line in txt.lines() {
+            let line = raw_line.trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            if let Some(f) = crate::stopctl::requested(Some(&run_dir)) {
+                println!("sweep: STOPPED by {f}; partial results flushed in {sweep_out}");
+                let _ = std::io::stdout().flush();
+                break;
+            }
+            let mut sp = line.splitn(2, |c: char| c == '\t' || c.is_whitespace());
+            let name = sp.next().unwrap().trim().to_string();
+            let pstr = sp.next().expect("sweep line missing params").trim();
+            let v: Vec<f64> = pstr.split(',').map(|x| x.trim().parse::<f64>().expect("sweep float")).collect();
+            let arr: [f64; NDIM] = v.as_slice().try_into().unwrap_or_else(|_| panic!("{name}: expected {NDIM} params, got {}", v.len()));
+            let th_r = Theta::from_vec(&arr);
+            let ts = Instant::now();
+            let raw_r = fit_head(&raw_orig, &samples, &bk_idx, &th_r);
+            raw_r.save(&p_plus).expect("save sweep candidate");
+            let ev_r = Ev::Net(Nnue::load(&p_plus).expect("load sweep candidate"));
+            let (sc, pn) = play_match(&ev_r, &ev_base, sweep_slice, search_depth, search_nodes, threads);
+            let (el, ci, ls) = calc_stats(sc, &pn);
+            let dt = ts.elapsed().as_secs_f64();
+            if sc > best_sc {
+                best_sc = sc;
+                best_name = name.clone();
+                if let Some(par) = Path::new(&out_net).parent() {
+                    let _ = fs::create_dir_all(par);
+                }
+                raw_r.save(&out_net).expect("save best sweep net");
+            }
+            println!(
+                "[sweep] {:<22} | {:.2}% | Elo {:+5.1} +- {:4.1} | LOS {:5.1}% | penta {:?} ({:.1}s)",
+                name, 100.0 * sc, el, ci, ls, pn, dt
+            );
+            let _ = std::io::stdout().flush();
+            writeln!(tsv_f, "{name}\t{sc:.6}\t{el:+.2}\t{ci:.2}\t{ls:.2}\t{pn:?}\t{dt:.1}\t{pstr}").unwrap();
+            let _ = tsv_f.flush();
+        }
+        println!("[sweep] best = {best_name} ({:.2}%) saved to {out_net}", 100.0 * best_sc);
+        let _ = std::io::stdout().flush();
+        let _ = fs::remove_dir_all(&tmp_dir);
+        return ExitCode::SUCCESS;
+    }
+
+    let faith_n = pairs.min(100);
+    let (sc_faith, pn_faith) = play_match(&ev_base, &ev_orig, &all_books[1100..1100 + faith_n], search_depth, search_nodes, threads);
+    let faith_line = format!(
+        "[startup] BASE_HEAD ({out_base}) vs ORIG_NET ({faith_n}p {search_desc}): {:.2}% | Elo {:+.1} | penta {:?}",
+        100.0 * sc_faith,
+        to_elo(sc_faith),
+        pn_faith
+    );
+    println!("{faith_line}");
+    let _ = std::io::stdout().flush();
 
     let mut th = Theta::spsa_start();
     let mut th_vec = th.to_vec();
-    let mut sum_vec = [0.0f64; 21];
+    let mut sum_vec = [0.0f64; NDIM];
     let mut sum_n = 0usize;
     let avg_start = iters / 3;
-    let mut scale = [0.15f64; 21];
-    scale[16] = 0.12; // gamma_proof
-    scale[17] = 0.30; // pool_trust
-    scale[18] = 0.20; // proof_direct
-    scale[19] = 0.15; // td_alpha
-    scale[20] = 0.15; // proof_blend
+    let mut scale = [0.12f64; NDIM];
+    scale[16] = 0.12; // td_alpha[0]
+    scale[17] = 0.12; // td_alpha[1]
+    scale[18] = 0.12; // td_alpha[2]
+    scale[19] = 0.12; // td_alpha[3]
+    scale[20] = 0.12; // td_lambda
+    scale[21] = 45.0; // cp_scale
+    scale[22] = 0.10; // gamma_proof
+    scale[23] = 0.25; // pool_trust
+    scale[24] = 0.15; // proof_direct
+    scale[25] = 0.12; // proof_blend
+    scale[26] = 0.20; // loss_pow
 
     let mut rng = seed ^ 0x9E37_79B9_7F4A_7C15;
     fn next_bit(rng: &mut u64) -> f64 {
@@ -1308,12 +1528,12 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
         if (*rng & 1) == 0 { 1.0 } else { -1.0 }
     }
 
-    let mut history_lines: Vec<String> = Vec::new();
-    // LAWS A14 (user D1307): the full SPSA state goes to `{out_json}.ckpt` after every iteration; STOP in the out folder
-    // or C:/gitProjects/STOP_ALL is checked before every iteration and inside every match (a stopped iteration is
-    // discarded, nothing of it is applied); the same command + --resume continues at that iteration.
+    let mut history_lines: Vec<String> = vec![faith_line];
+    // LAWS A14: full SPSA state + incremental log flushed on disk after every iteration.
     let ck_path = format!("{out_json}.ckpt");
+    let log_path = format!("{out_json}.log");
     let run_dir = std::path::Path::new(&out_json).parent().map(|p| p.to_path_buf()).unwrap_or_else(|| ".".into());
+    let _ = fs::create_dir_all(&run_dir);
     let _ = crate::stopctl::RUN_DIR.set(run_dir.clone());
     let mut k0 = 0usize;
     if args.iter().any(|a| a == "--resume") {
@@ -1326,8 +1546,8 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
         };
         let mut r = crate::stopctl::Rd::new(&dd);
         let ok = (|| -> Result<(), String> {
-            if r.str()? != "SPCK1" || r.u64()? != iters as u64 || r.u64()? != seed {
-                return Err("not a spsa-blend checkpoint of this setup (--iters / --seed)".into());
+            if r.str()? != "SPCK2" || r.u64()? != iters as u64 || r.u64()? != seed {
+                return Err("not a SPCK2 spsa-blend checkpoint of this setup (--iters / --seed)".into());
             }
             k0 = r.u64()? as usize;
             rng = r.u64()?;
@@ -1339,6 +1559,7 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
                 *v = r.f64()?;
             }
             let nh = r.u64()? as usize;
+            history_lines.clear();
             for _ in 0..nh {
                 history_lines.push(r.str()?);
             }
@@ -1351,13 +1572,14 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
         th = Theta::from_vec(&th_vec);
         th_vec = th.to_vec();
         println!("spsa-blend: RESUMED from {ck_path} at iteration {} of {iters}", k0 + 1);
+        let _ = std::io::stdout().flush();
     } else if std::path::Path::new(&ck_path).exists() {
         eprintln!("spsa-blend: {ck_path} exists: continue it with --resume, or delete it to start over");
         return ExitCode::from(2);
     }
-    let save_ck = |k: usize, rng: u64, th_vec: &[f64; 21], sum_vec: &[f64; 21], sum_n: usize, hist: &[String]| -> Result<(), String> {
+    let save_ck = |k: usize, rng: u64, th_vec: &[f64; NDIM], sum_vec: &[f64; NDIM], sum_n: usize, hist: &[String]| -> Result<(), String> {
         let mut x = crate::stopctl::Wr::default();
-        x.str("SPCK1").u64(iters as u64).u64(seed).u64(k as u64).u64(rng).u64(sum_n as u64);
+        x.str("SPCK2").u64(iters as u64).u64(seed).u64(k as u64).u64(rng).u64(sum_n as u64);
         for v in th_vec.iter() {
             x.f64(*v);
         }
@@ -1368,8 +1590,11 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
         for h in hist {
             x.str(h);
         }
+        let _ = fs::write(&log_path, hist.join("\n") + "\n");
         crate::stopctl::write_atomic(&ck_path, &x.0)
     };
+    let _ = fs::write(&log_path, history_lines.join("\n") + "\n");
+
     for k in k0..iters {
         if let Some(f) = crate::stopctl::requested(Some(&run_dir)) {
             if let Err(e) = save_ck(k, rng, &th_vec, &sum_vec, sum_n, &history_lines) {
@@ -1381,12 +1606,12 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
         }
         let rng_before = rng;
         let it_t0 = Instant::now();
-        let ck = 1.0 / ((k + 1) as f64).powf(0.101);
-        let ak = 8.0 / ((k + 5) as f64).powf(0.602);
-        let mut delta = [0.0f64; 21];
+        let ck = c0_init / ((k + 1) as f64).powf(0.101);
+        let ak = ak_init / ((k + 5) as f64).powf(0.602);
+        let mut delta = [0.0f64; NDIM];
         let mut v_p = th_vec;
         let mut v_m = th_vec;
-        for i in 0..21 {
+        for i in 0..NDIM {
             delta[i] = next_bit(&mut rng);
             v_p[i] += ck * scale[i] * delta[i];
             v_m[i] -= ck * scale[i] * delta[i];
@@ -1401,9 +1626,8 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
         let ev_p = Ev::Net(Nnue::load(&p_plus).expect("load plus"));
         let ev_m = Ev::Net(Nnue::load(&p_minus).expect("load minus"));
         let b0 = 1200 + (k * pairs) % 8000;
-        let (score_p, penta) = play_match(&ev_p, &ev_m, &all_books[b0..b0 + pairs], 0, nodes, threads);
+        let (score_p, penta) = play_match(&ev_p, &ev_m, &all_books[b0..b0 + pairs], search_depth, search_nodes, threads);
         if let Some(f) = crate::stopctl::requested(Some(&run_dir)) {
-            // the match was cut short: discard this iteration (nothing applied), resume replays it from the same rng
             if let Err(e) = save_ck(k, rng_before, &th_vec, &sum_vec, sum_n, &history_lines) {
                 eprintln!("spsa-blend: checkpoint: {e}");
                 return ExitCode::from(1);
@@ -1413,9 +1637,9 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
         }
         let g_sig = ((score_p - 0.5) * 2.0).clamp(-0.20, 0.20);
 
-        // Compute raw gradient update, then smooth only the w_res[0..16] update (never diffuse theta directly)
-        let mut upd = [0.0f64; 21];
-        for i in 0..21 {
+        // Compute raw gradient update, then smooth w_res[0..16] (0.2/0.6/0.2) and td_alpha[0..4] (0.15/0.70/0.15)
+        let mut upd = [0.0f64; NDIM];
+        for i in 0..NDIM {
             upd[i] = ak * scale[i] * g_sig / (ck * delta[i]);
         }
         let mut upd_sm = upd;
@@ -1424,41 +1648,50 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
             let right = if b + 1 < NB { upd[b + 1] } else { upd[b] };
             upd_sm[b] = 0.20 * left + 0.60 * upd[b] + 0.20 * right;
         }
-        for i in 0..21 {
+        for b in 0..4 {
+            let left = if b > 0 { upd[16 + b - 1] } else { upd[16 + b] };
+            let right = if b + 1 < 4 { upd[16 + b + 1] } else { upd[16 + b] };
+            upd_sm[16 + b] = 0.15 * left + 0.70 * upd[16 + b] + 0.15 * right;
+        }
+        for i in 0..NDIM {
             th_vec[i] += upd_sm[i];
         }
         th = Theta::from_vec(&th_vec);
         th_vec = th.to_vec();
         if k >= avg_start {
-            for i in 0..21 {
+            for i in 0..NDIM {
                 sum_vec[i] += th_vec[i];
             }
             sum_n += 1;
         }
         let msg = format!(
-            "[spsa {:>2}/{iters}] {:.1}% penta {:?} ({:.1}s) | gamma={:.3} trust={:.3} dir={:.3} td={:.3} pbl={:.3} | w_res=[{}]",
+            "[spsa {:>2}/{iters}] {:.1}% penta {:?} ({:.1}s) | cp={:.0} q={:.2} lam={:.2} td=[{}] gam={:.2} tr={:.2} dir={:.2} pbl={:.2} | w_res=[{}]",
             k + 1,
             100.0 * score_p,
             penta,
             it_t0.elapsed().as_secs_f64(),
+            th.cp_scale,
+            th.loss_pow,
+            th.td_lambda,
+            th.td_alpha.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>().join(","),
             th.gamma_proof,
             th.pool_trust,
             th.proof_direct,
-            th.td_alpha,
             th.proof_blend,
             th.w_res.iter().map(|v| format!("{v:.2}")).collect::<Vec<_>>().join(",")
         );
         println!("{msg}");
+        let _ = std::io::stdout().flush();
         history_lines.push(msg);
         if let Err(e) = save_ck(k + 1, rng, &th_vec, &sum_vec, sum_n, &history_lines) {
             eprintln!("spsa-blend: checkpoint: {e}");
             return ExitCode::from(1);
         }
 
-        if (k + 1) % 10 == 0 {
-            let chk_vec: [f64; 21] = if sum_n > 0 {
-                let mut avg = [0.0; 21];
-                for i in 0..21 {
+        if chk_every > 0 && (k + 1) % chk_every == 0 {
+            let chk_vec: [f64; NDIM] = if sum_n > 0 {
+                let mut avg = [0.0; NDIM];
+                for i in 0..NDIM {
                     avg[i] = sum_vec[i] / sum_n as f64;
                 }
                 avg
@@ -1469,17 +1702,19 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
             let raw_chk = fit_head(&raw_orig, &samples, &bk_idx, &th_chk);
             raw_chk.save(&p_chk).expect("save chk head");
             let ev_chk = Ev::Net(Nnue::load(&p_chk).expect("load chk head"));
-            let chk_n = pairs.min(800);
-            let (sc_chk, pn_chk) = play_match(&ev_chk, &ev_base, &all_books[9200..9200 + chk_n], 0, nodes, threads);
+            let chk_n = pairs.max(200).min(800);
+            let (sc_chk, pn_chk) = play_match(&ev_chk, &ev_base, &all_books[9200..9200 + chk_n], search_depth, search_nodes, threads);
             let chk_msg = format!(
-                "[chk iter {}] CURRENT vs BASE_HEAD: {:.1}% | Elo {:+.1} | penta {:?}",
+                "[chk iter {}] CURRENT vs BASE_HEAD ({chk_n}p {search_desc}): {:.1}% | Elo {:+.1} | penta {:?}",
                 k + 1,
                 100.0 * sc_chk,
                 to_elo(sc_chk),
                 pn_chk
             );
             println!("{chk_msg}");
+            let _ = std::io::stdout().flush();
             history_lines.push(chk_msg);
+            let _ = fs::write(&log_path, history_lines.join("\n") + "\n");
             if let Some(f) = crate::stopctl::requested(Some(&run_dir)) {
                 println!("spsa-blend: STOPPED by {f} after iteration {} (its check match may be partial): state {ck_path}; the same command + --resume continues", k + 1);
                 return ExitCode::SUCCESS;
@@ -1487,9 +1722,9 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
         }
     }
 
-    let final_vec: [f64; 21] = if sum_n > 0 {
-        let mut avg = [0.0; 21];
-        for i in 0..21 {
+    let final_vec: [f64; NDIM] = if sum_n > 0 {
+        let mut avg = [0.0; NDIM];
+        for i in 0..NDIM {
             avg[i] = sum_vec[i] / sum_n as f64;
         }
         avg
@@ -1500,44 +1735,59 @@ pub fn run_spsa(args: &[String]) -> ExitCode {
     let raw_best = fit_head(&raw_orig, &samples, &bk_idx, &th_best);
     raw_best.save(&out_net).expect("save best head");
 
-    println!("\n=== Final Validation ({val_pairs} unseen pairs @book0=10000, {val_nodes} nodes/move) ===");
+    println!("\n=== Final Validation ({val_pairs} unseen pairs @book0=10000, {val_desc}) ===");
     println!(
-        "  Polyak best Theta: gamma={:.4} pool_trust={:.4} proof_direct={:.4} td_alpha={:.4} proof_blend={:.4}",
-        th_best.gamma_proof, th_best.pool_trust, th_best.proof_direct, th_best.td_alpha, th_best.proof_blend
+        "  Polyak best Theta: cp_scale={:.1} loss_pow={:.3} td_lambda={:.3} td_alpha=[{}] gamma={:.4} trust={:.4} dir={:.4} pbl={:.4}",
+        th_best.cp_scale,
+        th_best.loss_pow,
+        th_best.td_lambda,
+        th_best.td_alpha.iter().map(|v| format!("{v:.3}")).collect::<Vec<_>>().join(","),
+        th_best.gamma_proof,
+        th_best.pool_trust,
+        th_best.proof_direct,
+        th_best.proof_blend
     );
     println!(
         "  w_res[0..15]: {}",
         th_best.w_res.iter().map(|v| format!("{v:.4}")).collect::<Vec<_>>().join(",")
     );
+    let _ = std::io::stdout().flush();
 
     let ev_best = Ev::Net(Nnue::load(&out_net).expect("load best head"));
-    let ev_orig = Ev::Net(Nnue::load(&net_path).expect("load orig net"));
     let val_slice = &all_books[10_000..10_000 + val_pairs];
-    let (sc_b, pn_b) = play_match(&ev_best, &ev_base, val_slice, 0, val_nodes, threads);
-    let (sc_o, pn_o) = play_match(&ev_best, &ev_orig, val_slice, 0, val_nodes, threads);
-    let res_line1 = format!("  SPSA_HEAD vs BASE_HEAD: {:.2}% | Elo {:+.1} | penta {:?}", 100.0 * sc_b, to_elo(sc_b), pn_b);
-    let res_line2 = format!("  SPSA_HEAD vs ORIG_NET : {:.2}% | Elo {:+.1} | penta {:?}", 100.0 * sc_o, to_elo(sc_o), pn_o);
+    let (sc_b, pn_b) = play_match(&ev_best, &ev_base, val_slice, val_depth, val_nodes, threads);
+    let (sc_o, pn_o) = play_match(&ev_best, &ev_orig, val_slice, val_depth, val_nodes, threads);
+    let res_line1 = format!("  SPSA_HEAD vs BASE_HEAD ({val_desc}): {:.2}% | Elo {:+.1} | penta {:?}", 100.0 * sc_b, to_elo(sc_b), pn_b);
+    let res_line2 = format!("  SPSA_HEAD vs ORIG_NET  ({val_desc}): {:.2}% | Elo {:+.1} | penta {:?}", 100.0 * sc_o, to_elo(sc_o), pn_o);
     println!("{res_line1}\n{res_line2}");
+    let _ = std::io::stdout().flush();
+    history_lines.push(res_line1);
+    history_lines.push(res_line2);
 
     let json = format!(
-        "{{\n  \"w_res\": [{}],\n  \"gamma_proof\": {:.6},\n  \"pool_trust\": {:.6},\n  \"proof_direct\": {:.6},\n  \"td_alpha\": {:.6},\n  \"proof_blend\": {:.6},\n  \"val_vs_base_score\": {:.6},\n  \"val_vs_base_elo\": {:.2},\n  \"val_vs_orig_score\": {:.6},\n  \"val_vs_orig_elo\": {:.2},\n  \"out_net\": \"{}\"\n}}\n",
+        "{{\n  \"w_res\": [{}],\n  \"td_alpha\": [{}],\n  \"td_lambda\": {:.6},\n  \"cp_scale\": {:.6},\n  \"gamma_proof\": {:.6},\n  \"pool_trust\": {:.6},\n  \"proof_direct\": {:.6},\n  \"proof_blend\": {:.6},\n  \"loss_pow\": {:.6},\n  \"val_desc\": \"{}\",\n  \"val_vs_base_score\": {:.6},\n  \"val_vs_base_elo\": {:.2},\n  \"val_vs_orig_score\": {:.6},\n  \"val_vs_orig_elo\": {:.2},\n  \"out_net\": \"{}\",\n  \"out_base\": \"{}\"\n}}\n",
         th_best.w_res.iter().map(|v| format!("{v:.6}")).collect::<Vec<_>>().join(", "),
+        th_best.td_alpha.iter().map(|v| format!("{v:.6}")).collect::<Vec<_>>().join(", "),
+        th_best.td_lambda,
+        th_best.cp_scale,
         th_best.gamma_proof,
         th_best.pool_trust,
         th_best.proof_direct,
-        th_best.td_alpha,
         th_best.proof_blend,
+        th_best.loss_pow,
+        val_desc,
         sc_b,
         to_elo(sc_b),
         sc_o,
         to_elo(sc_o),
         out_net.replace('\\', "/"),
+        out_base.replace('\\', "/"),
     );
     if let Some(par) = Path::new(&out_json).parent() {
         let _ = fs::create_dir_all(par);
     }
     fs::write(&out_json, json).expect("write out_json");
-    let _ = fs::write(format!("{out_json}.log"), history_lines.join("\n") + "\n");
+    let _ = fs::write(&log_path, history_lines.join("\n") + "\n");
     let _ = fs::remove_dir_all(&tmp_dir);
     ExitCode::SUCCESS
 }

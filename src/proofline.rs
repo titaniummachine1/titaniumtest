@@ -114,6 +114,15 @@ fn zx_label(f: &mut std::io::BufWriter<std::fs::File>, b: &Board, ply: u32, kind
         if a.best.is_empty() { "-" } else { a.best.as_str() }
     )
     .map_err(|e| format!("zxlabels: {e}"))?;
+    // LAWS A16: every finished annotation reaches the OS immediately (no buffer waiting for the run to end)
+    f.flush().map_err(|e| format!("zxlabels flush: {e}"))?;
+    // LAWS A15: force page cache -> SSD at most every 30 s (a hard power cut loses <=30 s of annotations)
+    static ZX_SYNC_MS: AtomicU64 = AtomicU64::new(0);
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0);
+    if now.saturating_sub(ZX_SYNC_MS.load(Relaxed)) >= 30_000 {
+        f.get_ref().sync_data().map_err(|e| format!("zxlabels sync: {e}"))?;
+        ZX_SYNC_MS.store(now, Relaxed);
+    }
     Ok(())
 }
 
@@ -523,8 +532,53 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     let first_ms = crate::flag_f64(args, "--first-ms").unwrap_or(FIRST_COST_MS).max(1.0);
     let confirm = crate::flag_u64(args, "--confirm").unwrap_or(2).max(1) as u32;
     let min_stones = crate::flag_u64(args, "--min-stones").unwrap_or(40) as u32;
+    let exact = args.iter().any(|a| a == "--exact");
     let abort = f("--abort").unwrap_or_else(|| DEFAULT_ABORT.to_string());
     let limit = crate::flag_u64(args, "--limit-games").unwrap_or(u64::MAX) as usize;
+    // D1700: global-queue support — skip positions that were already proven or already searched, and refuse any
+    // candidate inside the held-out tail (val_v20tail). --list-cands writes the candidate list and exits.
+    let excl: std::collections::HashSet<u64> = match f("--exclude-keys") {
+        Some(p) => {
+            let txt = std::fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?;
+            let mut s = std::collections::HashSet::new();
+            for l in txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if let Ok(k) = u64::from_str_radix(l, 16) {
+                    s.insert(k);
+                }
+            }
+            eprintln!("proof-lines: {} exclusion keys from {p}", s.len());
+            s
+        }
+        None => std::collections::HashSet::new(),
+    };
+    let tailset: std::collections::HashSet<u64> = match f("--tail") {
+        Some(p) => {
+            let p = if p.ends_with(".tdat") { p } else { format!("{p}.tdat") };
+            let tb = std::fs::read(&p).map_err(|e| format!("{p}: {e}"))?;
+            if tb.len() % 48 != 0 {
+                return Err(format!("{p}: size {} is not a multiple of 48", tb.len()));
+            }
+            let mut s = std::collections::HashSet::new();
+            for c in tb.chunks_exact(48) {
+                let o0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+                let o1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+                s.insert(crate::gamedata::pos_key(o0, o1, 0));
+            }
+            eprintln!("proof-lines: {} held-out tail keys from {p}", s.len());
+            s
+        }
+        None => std::collections::HashSet::new(),
+    };
+    let mut list_w: Option<std::io::BufWriter<std::fs::File>> = match f("--list-cands") {
+        Some(p) => {
+            let mut w = std::io::BufWriter::new(std::fs::File::create(&p).map_err(|e| format!("{p}: {e}"))?);
+            // zxlabels-compatible: a listed candidate can be fed straight to `ti ltc --targets`
+    writeln!(w, "occ0\tocc1\tkey\tply\tstones\tturn\tkind\tscore_zx\tdepth\tnodes\tms\tmove\tcode").map_err(|e| e.to_string())?;
+            Some(w)
+        }
+        None => None,
+    };
+    let (mut skipped_excl, mut tail_hits) = (0u64, 0u64);
     let c = Counts::default();
     // 1. games -> contexts; every endgame position (first occurrence) -> a candidate with its prior chance of a proof
     let start = Board::start();
@@ -532,7 +586,7 @@ fn run_inner(args: &[String]) -> Result<(), String> {
     let mut cands: Vec<(u32, u32)> = Vec::new(); // (ctx, ply)
     let mut heap = std::collections::BinaryHeap::new();
     let mut seen = std::collections::HashSet::new();
-    'files: for t in list_tgams(&spec)? {
+    'files: for (_fi, t) in list_tgams(&spec)?.into_iter().enumerate() {
         for g in crate::gamedata::GameReader::open(&t)?.flatten() {
             if c.games.load(Relaxed) as usize >= limit {
                 break 'files;
@@ -554,8 +608,32 @@ fn run_inner(args: &[String]) -> Result<(), String> {
             let ci = ctxs.len() as u32;
             for (i, p) in plies.iter().enumerate() {
                 let b = p.board;
-                if (b.occ[0] | b.occ[1]).count_ones() < min_stones || b.bz_over() || i >= BZ_GAME_PLIES || !seen.insert(key(&b)) {
+                // D16b DEFAULT: a proof covers its whole D4 class, so candidates, dedup and exclusions are canonical;
+                // --exact opts out (exact stones only), matching ti data proof-upgrade.
+                let ck = if exact { key(&b) } else { crate::gamedata::d4_key(b.me(), b.opp(), 0) };
+                if (b.occ[0] | b.occ[1]).count_ones() < min_stones || b.bz_over() || i >= BZ_GAME_PLIES || !seen.insert(ck) {
                     continue;
+                }
+                if excl.contains(&ck) {
+                    skipped_excl += 1;
+                    continue;
+                }
+                if tailset.contains(&key(&b)) {
+                    tail_hits += 1;
+                    continue;
+                }
+                if let Some(w) = &mut list_w {
+                    writeln!(
+                        w,
+                        "{:016x}\t{:016x}\t{:016x}\t{}\t{}\t{}\tdrop\t0\t0\t0\t0\t0000\t0",
+                        b.me(),
+                        b.opp(),
+                        key(&b),
+                        i,
+                        (b.occ[0] | b.occ[1]).count_ones(),
+                        b.turn
+                    )
+                    .map_err(|e| e.to_string())?;
                 }
                 let chance = p.score.map(|s| chance_ti(s.abs())).unwrap_or(0.28);
                 heap.push(QItem { prio: rate(chance, first_ms), cand: cands.len() as u32, used_ms: 0, reached_ms: 0 });
@@ -569,6 +647,18 @@ fn run_inner(args: &[String]) -> Result<(), String> {
         "proof-lines: {} games, {total_cands} candidate positions (>= {min_stones} stones), zataxx {zexe}, {threads} threads, dynamic queue (re-ranked at every depth), at most {max_ms} ms per position, confirm {confirm} -> {out}.tgam/.tbst",
         c.games.load(Relaxed)
     );
+    if tail_hits > 0 {
+        // safe: a tail candidate is never searched or labelled (the merge's own tail guard stays as the final check)
+        eprintln!("proof-lines: {tail_hits} candidate positions are in the held-out tail; SKIPPED (never searched)");
+    }
+    if let Some(mut w) = list_w {
+        w.flush().map_err(|e| e.to_string())?;
+        eprintln!("proof-lines: {total_cands} candidates listed ({skipped_excl} excluded by {} keys, 0 in the held-out tail)", if exact { "exact" } else { "D4" });
+        return Ok(());
+    }
+    if skipped_excl > 0 {
+        eprintln!("proof-lines: {skipped_excl} candidates skipped as already proven/searched ({} keys)", if exact { "exact" } else { "D4" });
+    }
     let heap = Mutex::new(heap);
     let active = AtomicUsize::new(0);
     // never overwrite earlier output (a finished or partial run stays as it is; the caller moves it away first)

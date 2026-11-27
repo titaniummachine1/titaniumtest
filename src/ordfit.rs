@@ -11,21 +11,40 @@ use std::process::ExitCode;
 use titanium::board::{reach_union, RING1};
 use titanium::{Board, Move, MoveList};
 
-const NF: usize = 9;
-const NAMES: [&str; NF] = ["captures", "clone", "jump_origin_conn", "dest_own_nbrs", "dest_empty_nbrs_after", "opp_best_recapture", "net_exchange", "policy_logit", "hce_child_cp_x1000"];
+const NF: usize = 13;
+const NAMES: [&str; NF] = [
+    "captures",
+    "clone",
+    "jump_origin_conn",
+    "dest_own_nbrs",
+    "dest_empty_nbrs_after",
+    "opp_best_recapture",
+    "net_exchange",
+    "policy_logit",
+    "hce_child_cp_x1000",
+    // D1691 (Option 2): the four hand-built importance terms, fitted against the residual over policy.
+    "captures_sq",
+    "deny_at_to",
+    "evac_from",
+    "hole_exposed",
+];
 /// D1578: --with-hce adds feature 9 = the engine's cheap HCE (search::evaluate, no tuple) of the child, mover's view, in 1000 cp
 static WITH_HCE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// D1576: --with-policy adds the bundled policy logit as feature 8 (0 otherwise, so its weight stays 0)
 static WITH_POL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// D1691: restrict the fit to the stone range under test (b0..b10 = >= 18 stones).
+static MIN_STONES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+static MAX_STONES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(49);
 /// today's engine ordering (search.rs: captures x 1000 + clone 500 - jump (500 + 250 per origin connection)) in units of 1000
-const TODAY: [f32; NF] = [1.0, 1.0, -0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+const TODAY: [f32; NF] = [1.0, 1.0, -0.25, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 /// the engine's real mix today: hand terms + policy at 100,000 units per logit = 100 in units of 1000
-const ENGINE: [f32; NF] = [1.0, 1.0, -0.25, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0];
+const ENGINE: [f32; NF] = [1.0, 1.0, -0.25, 0.0, 0.0, 0.0, 0.0, 100.0, 0.0, 0.0, 0.0, 0.0, 0.0];
 
 struct Pos {
     b: Board,
     best: Move,
     val: bool,
+    ply: u16,
 }
 
 fn feats(b: &Board, m: Move) -> [f32; NF] {
@@ -52,7 +71,14 @@ fn feats(b: &Board, m: Move) -> [f32; NF] {
     let reply = reply as f32;
     let pl = if WITH_POL.load(std::sync::atomic::Ordering::Relaxed) { titanium::policy::bundled().map(|p| p.logit(b, m)).unwrap_or(0.0) } else { 0.0 };
     let hce = if WITH_HCE.load(std::sync::atomic::Ordering::Relaxed) { -(titanium::search::evaluate(&b.make(m), None, false) as f32) / 1000.0 } else { 0.0 };
-    [caps, if clone { 1.0 } else { 0.0 }, conn, own_n, empty_n, reply, caps - reply, pl, hce]
+    // D1691: opp_reach = dilate2(opp). deny_at(to) is exact on clones and jumps; evac_from is jump-only; a vacated
+    // origin only counts as a hole when the opponent can actually reach it.
+    let opp_reach = reach_union(opp);
+    let deny = if tb & opp_reach != 0 { (RING1[to] & me).count_ones() as f32 } else { 0.0 };
+    let jump = !clone;
+    let evac = if jump && (RING1[m.from as usize] & empty & opp_reach) != 0 { 1.0 } else { 0.0 };
+    let hole_exposed = if jump && (from_hole & opp_reach) != 0 { conn } else { 0.0 };
+    [caps, if clone { 1.0 } else { 0.0 }, conn, own_n, empty_n, reply, caps - reply, pl, hce, caps * caps, deny, evac, hole_exposed]
 }
 
 fn same(a: Move, b: Move) -> bool {
@@ -90,7 +116,58 @@ fn pos_eval(p: &Pos, w: &[f32; NF], ml: &mut MoveList, fv: &mut Vec<[f32; NF]>, 
     Some((loss, rank))
 }
 
-/// expected top-k credit of the best move when `gt` moves score above it and `eq` others tie with it (random tie order)
+/// Expected top-k credit, MRR and mean rank per phase (D1691: the phase split is the point — a global average hid the
+/// ply-80 inversion that killed imp_scale=5).
+#[derive(Default, Clone, Copy)]
+struct St {
+    n: usize,
+    t1: f64,
+    t3: f64,
+    mrr: f64,
+    rank: f64,
+}
+
+impl St {
+    fn add(&mut self, gt: usize, eq: usize) {
+        self.n += 1;
+        self.t1 += tie_credit(gt, eq, 1);
+        self.t3 += tie_credit(gt, eq, 3);
+        self.mrr += 1.0 / (gt as f64 + 1.0);
+        self.rank += gt as f64 + 1.0 + eq as f64 * 0.5;
+    }
+    fn line(&self, tag: &str) {
+        let n = self.n.max(1) as f64;
+        println!(
+            "      {tag:12} n {:6}  top1 {:6.2}%  top3 {:6.2}%  MRR {:.4}  mean rank {:5.2}",
+            self.n,
+            100.0 * self.t1 / n,
+            100.0 * self.t3 / n,
+            self.mrr / n,
+            self.rank / n
+        );
+    }
+}
+
+fn stats_full(ps: &[Pos], w: &[f32; NF]) -> (f64, [St; 5]) {
+    let (mut ml, mut fv) = (MoveList::new(), Vec::new());
+    let mut ce = 0.0;
+    let mut s = [St::default(); 5];
+    for p in ps.iter().filter(|p| p.val) {
+        if let Some((loss, (gt, eq))) = pos_eval(p, w, &mut ml, &mut fv, None) {
+            ce += loss;
+            s[0].add(gt, eq);
+            let b = ((p.b.empty().count_ones() as usize) * 16 / 50).min(15);
+            let bi = if b <= 6 { 1 } else if b <= 10 { 2 } else { 3 };
+            s[bi].add(gt, eq);
+            if p.ply >= 80 {
+                s[4].add(gt, eq);
+            }
+        }
+    }
+    let n = s[0].n.max(1) as f64;
+    (ce / n, s)
+}
+
 fn tie_credit(gt: usize, eq: usize, k: usize) -> f64 {
     if gt >= k {
         0.0
@@ -114,29 +191,32 @@ fn val_stats(ps: &[Pos], w: &[f32; NF]) -> (f64, f64, f64, usize) {
     (l / nf, t1 / nf, t3 / nf, n)
 }
 
-fn policy_stats(ps: &[Pos]) -> Option<(f64, f64, usize)> {
+fn policy_stats(ps: &[Pos]) -> Option<([St; 5], usize)> {
     let pol = titanium::policy::bundled()?;
     let mut ml = MoveList::new();
-    let (mut t1, mut t3, mut n) = (0f64, 0f64, 0usize);
+    let mut s = [St::default(); 5];
     for p in ps.iter().filter(|p| p.val) {
         p.b.legal_moves_dedup_into(&mut ml);
         let mut sc = Vec::with_capacity(ml.len());
         let mut bs = None;
         for m in ml.iter() {
-            let s = pol.logit(&p.b, m);
+            let v = pol.logit(&p.b, m);
             if same(m, p.best) {
-                bs = Some(s);
+                bs = Some(v);
             }
-            sc.push(s);
+            sc.push(v);
         }
         let Some(bs) = bs else { continue };
-        let (gt, eq) = (sc.iter().filter(|&&s| s > bs).count(), sc.iter().filter(|&&s| s == bs).count() - 1);
-        t1 += tie_credit(gt, eq, 1);
-        t3 += tie_credit(gt, eq, 3);
-        n += 1;
+        let (gt, eq) = (sc.iter().filter(|&&v| v > bs).count(), sc.iter().filter(|&&v| v == bs).count() - 1);
+        s[0].add(gt, eq);
+        let b = ((p.b.empty().count_ones() as usize) * 16 / 50).min(15);
+        let bi = if b <= 6 { 1 } else if b <= 10 { 2 } else { 3 };
+        s[bi].add(gt, eq);
+        if p.ply >= 80 {
+            s[4].add(gt, eq);
+        }
     }
-    let nf = n.max(1) as f64;
-    Some((t1 / nf, t3 / nf, n))
+    Some((s, s[0].n))
 }
 
 fn load(spec: &str) -> Result<Vec<Pos>, String> {
@@ -173,8 +253,13 @@ fn load(spec: &str) -> Result<Vec<Pos>, String> {
                 }
                 let Some(played) = titanium::ttcodec::decode_move(&b, code) else { break };
                 if let Some(bm) = labels.get(pi).and_then(|&(lc, _)| titanium::ttcodec::decode_move(&b, lc & 0x3ff)).filter(|m| !m.is_pass()) {
-                    ps.push(Pos { b, best: bm, val });
-                    got += 1;
+                    let st = (b.occ[0] | b.occ[1]).count_ones();
+                    if st >= MIN_STONES.load(std::sync::atomic::Ordering::Relaxed)
+                        && st <= MAX_STONES.load(std::sync::atomic::Ordering::Relaxed)
+                    {
+                        ps.push(Pos { b, best: bm, val, ply: pi as u16 });
+                        got += 1;
+                    }
                 }
                 b = b.make(played);
             }
@@ -195,6 +280,8 @@ pub fn run(args: &[String]) -> ExitCode {
     WITH_POL.store(with_pol, std::sync::atomic::Ordering::Relaxed);
     let with_hce = crate::has_flag(args, "--with-hce");
     WITH_HCE.store(with_hce, std::sync::atomic::Ordering::Relaxed);
+    MIN_STONES.store(crate::flag_u64(args, "--min-stones").unwrap_or(0) as u32, std::sync::atomic::Ordering::Relaxed);
+    MAX_STONES.store(crate::flag_u64(args, "--max-stones").unwrap_or(49) as u32, std::sync::atomic::Ordering::Relaxed);
     let bs = crate::flag_u64(args, "--batch").unwrap_or(4096) as usize;
     let ps = match load(&spec) {
         Ok(p) => p,
@@ -205,10 +292,16 @@ pub fn run(args: &[String]) -> ExitCode {
     };
     let ntr = ps.iter().filter(|p| !p.val).count();
     println!("[ordfit] {} positions ({} train, {} held-out games' positions), features {:?}", ps.len(), ntr, ps.len() - ntr, NAMES);
-    let (l0, a1, a3, n) = val_stats(&ps, &TODAY);
-    println!("[ordfit] TODAY's hand weights {TODAY:?}: val CE {l0:.5} top1 {:.2}% top3 {:.2}% (n {n})", 100.0 * a1, 100.0 * a3);
-    if let Some((p1, p3, pn)) = policy_stats(&ps) {
-        println!("[ordfit] POLICY HEAD (bundled): top1 {:.2}% top3 {:.2}% (n {pn})", 100.0 * p1, 100.0 * p3);
+    let (l0, s0) = stats_full(&ps, &TODAY);
+    println!("[ordfit] TODAY's hand weights: val CE {l0:.5}");
+    for (i, tag) in ["all", "dense b0..b6", "endgame b7..b10", "midgame b11+", "ply 80+ replay"].iter().enumerate() {
+        s0[i].line(tag);
+    }
+    if let Some((sp, pn)) = policy_stats(&ps) {
+        println!("[ordfit] POLICY HEAD (bundled), {pn} positions:");
+        for (i, tag) in ["all", "dense b0..b6", "endgame b7..b10", "midgame b11+", "ply 80+ replay"].iter().enumerate() {
+            sp[i].line(tag);
+        }
     }
     if with_hce {
         let mut hw = [0f32; NF];
@@ -217,14 +310,25 @@ pub fn run(args: &[String]) -> ExitCode {
         println!("[ordfit] HCE ALONE (child evaluate, no tuple): val CE {lh:.5} top1 {:.2}% top3 {:.2}%", 100.0 * h1, 100.0 * h3);
     }
     if with_pol {
-        let (le, e1, e3, _) = val_stats(&ps, &ENGINE);
-        println!("[ordfit] ENGINE mix today (hand + 100 x policy logit): val CE {le:.5} top1 {:.2}% top3 {:.2}%", 100.0 * e1, 100.0 * e3);
+        let (le, se) = stats_full(&ps, &ENGINE);
+        println!("[ordfit] ENGINE mix today (hand + 100 x policy logit): val CE {le:.5}");
+        for (i, tag) in ["all", "dense b0..b6", "endgame b7..b10", "midgame b11+", "ply 80+ replay"].iter().enumerate() {
+            se[i].line(tag);
+        }
     }
     let train: Vec<usize> = (0..ps.len()).filter(|&i| !ps[i].val).collect();
     // with the policy: start from the policy alone (weight 1 per logit) and let the fit mix the hand terms in
-    let mut w = if with_pol { [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0] } else { TODAY };
+    let mut w = if with_pol {
+        let mut a = [0f32; NF];
+        a[7] = 1.0;
+        a
+    } else {
+        TODAY
+    };
     if with_hce && !with_pol {
-        w = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0];
+        let mut a = [0f32; NF];
+        a[8] = 1.0;
+        w = a;
     }
     let (mut m1, mut m2) = ([0f64; NF], [0f64; NF]);
     let (b1, b2, eps) = (0.9f64, 0.999f64, 1e-8f64);
@@ -277,8 +381,11 @@ pub fn run(args: &[String]) -> ExitCode {
             }
         }
     }
-    let (vl, v1, v3, n) = val_stats(&ps, &best.1);
-    println!("[ordfit] BEST fitted weights: val CE {vl:.5} top1 {:.2}% top3 {:.2}% (n {n})", 100.0 * v1, 100.0 * v3);
+    let (vl, sb) = stats_full(&ps, &best.1);
+    println!("[ordfit] BEST fitted weights: val CE {vl:.5}");
+    for (i, tag) in ["all", "dense b0..b6", "endgame b7..b10", "midgame b11+", "ply 80+ replay"].iter().enumerate() {
+        sb[i].line(tag);
+    }
     for (k, name) in NAMES.iter().enumerate() {
         println!("[ordfit]   {name:24} {:+.4} (today {:+.4})", best.1[k], TODAY[k]);
     }

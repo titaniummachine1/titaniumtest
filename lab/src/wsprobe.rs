@@ -16,7 +16,7 @@ use titanium::nnfeat::{
     both as feat_both, G1_OFF, G2_NONE, G2_OFF, G3_OFF, G5_OFF, G6_OFF, G6_PAR_OFF, NUM_FEATS, SQ_STATES,
 };
 use titanium::nnue::Nnue;
-use titanium::Board;
+use titanium::{Board, MoveList};
 
 use crate::hcetrain::{sig, target};
 use crate::util::{arg, Rec, REC};
@@ -2037,8 +2037,8 @@ fn resurrect_net(net_path: &str, val_path: &str, n_val: usize, out_path: &str) {
     audit_net(out_path, Some(val_path), n_val);
 }
 
-/// D1227/D1267 (`R1`): Per-bucket through-zero cp scale match of NET against REF (`nnue_main.tnn`) + TNN3 `dis` refit.
-fn scale_match_net(net_path: &str, ref_path: &str, train_path: &str, val_path: &str, out_path: &str) {
+/// D1227/D1267 (`R1`) + D1657: Per-bucket through-zero cp scale match of NET against REF (`nnue_main.tnn`).
+fn scale_match_net(net_path: &str, ref_path: &str, train_path: &str, val_path: &str, out_path: &str, rms: bool, keep_dis: bool, dis_scale: bool, with_children: bool) {
     let mut raw = RawTnn::load(net_path).expect("load raw net");
     let net_a = Nnue::load(net_path).expect("load net_a");
     let net_ref = Nnue::load(ref_path).expect("load net_ref");
@@ -2048,30 +2048,65 @@ fn scale_match_net(net_path: &str, ref_path: &str, train_path: &str, val_path: &
     let v2 = &raw.magic == b"TNN2";
     let out_in = if v2 { l1 + l2 } else { l2 };
 
-    println!("=== R1 SCALE-MATCH TO REF: {net_path} -> ref {ref_path} ===");
-    let val = read_strided_train(val_path, 100_000);
+    println!("=== SCALE-MATCH TO REF: {net_path} -> ref {ref_path} (rms={rms}, keep_dis={keep_dis}, dis_scale={dis_scale}, with_children={with_children}) ===");
+    let n_val = if with_children { 25_000 } else if rms { 200_000 } else { 100_000 };
+    let val = read_strided_train(val_path, n_val);
     let mut sum_ab = vec![0.0f64; nb];
     let mut sum_aa = vec![0.0f64; nb];
+    let mut sum_bb = vec![0.0f64; nb];
+    let mut sum_abs_a = vec![0.0f64; nb];
+    let mut sum_abs_b = vec![0.0f64; nb];
+    let mut gt2k_a = vec![0usize; nb];
+    let mut gt2k_b = vec![0usize; nb];
+    let mut sum_dis_a = vec![0.0f64; nb];
+    let mut sum_dis_b = vec![0.0f64; nb];
     let mut cnt = vec![0usize; nb];
+    let mut ml = MoveList::new();
+    let mut boards = Vec::with_capacity(64);
     for r in &val {
-        let b = board_of(r);
-        let bk = raw.bucket(b.empty().count_ones() as usize);
-        let ya = net_a.forward(&b, 0.0) as f64;
-        if (ya * 400.0).abs() > 1500.0 {
-            continue;
+        let p = board_of(r);
+        boards.clear();
+        boards.push(p);
+        if with_children {
+            p.legal_moves_dedup_into(&mut ml);
+            boards.extend(ml.iter().map(|m| p.make(m)));
         }
-        let yref = net_ref.forward(&b, 0.0) as f64;
-        sum_ab[bk] += ya * yref;
-        sum_aa[bk] += ya * ya;
-        cnt[bk] += 1;
+        for b in &boards {
+            let bk = raw.bucket(b.empty().count_ones() as usize);
+            let (ya_f, da) = net_a.forward_with_dis(b, 0.0);
+            let ya = ya_f as f64;
+            if !rms && (ya * 400.0).abs() > 1500.0 {
+                continue;
+            }
+            let (yr_f, dr) = net_ref.forward_with_dis(b, 0.0);
+            let yref = yr_f as f64;
+            sum_ab[bk] += ya * yref;
+            sum_aa[bk] += ya * ya;
+            sum_bb[bk] += yref * yref;
+            sum_abs_a[bk] += (ya * 400.0).abs();
+            sum_abs_b[bk] += (yref * 400.0).abs();
+            if (ya * 400.0).abs() > 2000.0 {
+                gt2k_a[bk] += 1;
+            }
+            if (yref * 400.0).abs() > 2000.0 {
+                gt2k_b[bk] += 1;
+            }
+            sum_dis_a[bk] += da as f64;
+            sum_dis_b[bk] += dr as f64;
+            cnt[bk] += 1;
+        }
     }
     let mut scales = vec![1.0f64; nb];
     let mut prev_k = 1.0f64;
     for bk in 0..nb {
+        let k_ols = if cnt[bk] < 50 { 1.0 } else { sum_ab[bk] / sum_aa[bk].max(1e-12) };
+        let k_rms = if cnt[bk] < 50 { 1.0 } else { (sum_bb[bk] / sum_aa[bk].max(1e-12)).sqrt() };
         let k = if cnt[bk] < 50 {
             if bk == 15 { prev_k } else { 1.0 }
+        } else if rms {
+            k_rms.clamp(0.65, 1.35)
         } else {
-            (sum_ab[bk] / sum_aa[bk].max(1e-12)).clamp(0.70, 1.30)
+            k_ols.clamp(0.70, 1.30)
         };
         scales[bk] = k;
         prev_k = k;
@@ -2086,10 +2121,50 @@ fn scale_match_net(net_path: &str, ref_path: &str, train_path: &str, val_path: &
         if !raw.s57w.is_empty() {
             raw.s57w[bk] *= kf;
         }
-        println!("  R1 bk {:>2} (n={:>5}): k = {:.4}", bk, cnt[bk], k);
+        let c = cnt[bk].max(1) as f64;
+        println!(
+            "  R1 bk {:>2} (n={:>5}): k={:.4} (rms={:.4} ols={:.4}) | mean|cp| {:.0}/{:.0} | >2k% {:.1}%/{:.1}% | dis {:.0}/{:.0}",
+            bk,
+            cnt[bk],
+            k,
+            k_rms,
+            k_ols,
+            sum_abs_a[bk] / c,
+            sum_abs_b[bk] / c,
+            100.0 * (gt2k_a[bk] as f64) / c,
+            100.0 * (gt2k_b[bk] as f64) / c,
+            sum_dis_a[bk] / c,
+            sum_dis_b[bk] / c,
+        );
     }
 
-    if &raw.magic == b"TNN3" {
+    if dis_scale && &raw.magic == b"TNN3" && !raw.dis_w.is_empty() {
+        let dim = l1 + l2;
+        for bk in 0..nb {
+            let dsf = if cnt[bk] >= 50 && sum_dis_a[bk] > 1.0 {
+                (sum_dis_b[bk] / sum_dis_a[bk]).clamp(0.5, 2.0)
+            } else {
+                1.0
+            };
+            let dsf32 = dsf as f32;
+            for v in &mut raw.dis_w[bk * dim..(bk + 1) * dim] {
+                *v *= dsf32;
+            }
+            raw.dis_b[bk] *= dsf32;
+            let c = cnt[bk].max(1) as f64;
+            println!(
+                "  dis_scale bk {:>2}: dsf={:.4} (dis {:.1} -> ~{:.1} cp)",
+                bk,
+                dsf,
+                sum_dis_a[bk] / c,
+                dsf * (sum_dis_a[bk] / c),
+            );
+        }
+    }
+
+    if keep_dis {
+        println!("  [scale-match] --keep-dis: preserving original TNN3 dis_w/dis_b (dis_scale={dis_scale})");
+    } else if &raw.magic == b"TNN3" {
         let dim = l1 + l2;
         let pdim = dim + 1;
         let mut a = vec![vec![vec![0.0f64; pdim]; pdim]; nb];
@@ -2165,7 +2240,46 @@ fn scale_match_net(net_path: &str, ref_path: &str, train_path: &str, val_path: &
         dis_sum += d as f64;
         dis_max = dis_max.max(d);
     }
+    let mut chk_abs = vec![0.0f64; nb];
+    let mut chk_gt2k = vec![0usize; nb];
+    let mut chk_dis = vec![0.0f64; nb];
+    let mut chk_cnt = vec![0usize; nb];
+    let check_n = if with_children { 5_000.min(val.len()) } else { val.len() };
+    for r in &val[..check_n] {
+        let p = board_of(r);
+        boards.clear();
+        boards.push(p);
+        if with_children {
+            p.legal_moves_dedup_into(&mut ml);
+            boards.extend(ml.iter().map(|m| p.make(m)));
+        }
+        for b in &boards {
+            let bk = raw.bucket(b.empty().count_ones() as usize);
+            let (y, d) = reloaded.forward_with_dis(b, 0.0);
+            let cp = (y * 400.0).abs() as f64;
+            chk_abs[bk] += cp;
+            if cp > 2000.0 {
+                chk_gt2k[bk] += 1;
+            }
+            chk_dis[bk] += d as f64;
+            chk_cnt[bk] += 1;
+        }
+    }
     println!("  verified Nnue::load({out_path}) | 1k sample mean dis {:.1} cp (max {dis_max} cp)", dis_sum / 1000.0);
+    for bk in 0..4 {
+        let c = chk_cnt[bk].max(1) as f64;
+        println!(
+            "  post-reload bk {:>2}: n={:>5} | mean|cp| {:.0} (ref {:.0}) | >2k% {:.1}% (ref {:.1}%) | dis {:.0} (ref {:.0})",
+            bk,
+            chk_cnt[bk],
+            chk_abs[bk] / c,
+            sum_abs_b[bk] / cnt[bk].max(1) as f64,
+            100.0 * (chk_gt2k[bk] as f64) / c,
+            100.0 * (gt2k_b[bk] as f64) / cnt[bk].max(1) as f64,
+            chk_dis[bk] / c,
+            sum_dis_b[bk] / cnt[bk].max(1) as f64,
+        );
+    }
 }
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -2178,10 +2292,18 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     if let Some(p) = arg(args, "--scale-match") {
         let ref_p = arg(args, "--ref").expect("--scale-match requires --ref REF.tnn");
-        let tr = arg(args, "--train").expect("--scale-match requires --train TRAIN.tdat");
+        let rms = args.iter().any(|a| a == "--rms");
+        let keep_dis = args.iter().any(|a| a == "--keep-dis");
+        let dis_scale = args.iter().any(|a| a == "--dis-scale");
+        let with_children = args.iter().any(|a| a == "--with-children");
+        let tr = if keep_dis {
+            arg(args, "--train").unwrap_or_default()
+        } else {
+            arg(args, "--train").expect("--scale-match requires --train TRAIN.tdat")
+        };
         let vp = arg(args, "--val").expect("--scale-match requires --val VAL.tdat");
         let out = arg(args, "--out").expect("--scale-match requires --out OUT.tnn");
-        scale_match_net(&p, &ref_p, &tr, &vp, &out);
+        scale_match_net(&p, &ref_p, &tr, &vp, &out, rms, keep_dis, dis_scale, with_children);
         return ExitCode::SUCCESS;
     }
     if let Some(p) = arg(args, "--escape") {

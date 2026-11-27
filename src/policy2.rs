@@ -381,8 +381,99 @@ fn new_scratch() -> Scratch {
     Scratch { ml: MoveList::new(), mv: vec![], pv: vec![], rv: vec![], sv: vec![], kg: vec![], ky: vec![], keys: vec![], z: vec![], dz: vec![], qg: vec![], off: [0; 4] }
 }
 
+/// D1684: Fixed HCE prior over move-level features (superlinear captures + clone preference - superlinear
+/// 3x3 friendly-cluster jump-hole penalty), foldable bit-identically into exported TPOL3/TPOL6 `g` & `tor`.
+#[derive(Clone)]
+struct HcePrior {
+    enabled: bool,
+    g: [f32; 18],
+    conn: Vec<f32>,
+}
+
+impl HcePrior {
+    fn disabled() -> Self {
+        Self { enabled: false, g: [0.0; 18], conn: Vec::new() }
+    }
+
+    fn new(cap1: f32, cap2: f32, clone: f32, conn1: f32, conn2: f32) -> Self {
+        let mut g = [0.0f32; 18];
+        for c in 0..2usize {
+            let cb = if c == 1 { clone } else { 0.0 };
+            for fl in 0..9usize {
+                let f = fl as f32;
+                g[c * 9 + fl] = cap1 * f + cap2 * f * f + cb;
+            }
+        }
+        let mut conn = Vec::with_capacity(P3);
+        for code in 0..P3 {
+            let (mut x, mut cnt) = (code, 0u32);
+            for _ in 0..8 {
+                if x % 3 == 1 {
+                    cnt += 1;
+                }
+                x /= 3;
+            }
+            let n = cnt as f32;
+            conn.push(-conn1 * n - conn2 * n * n);
+        }
+        Self { enabled: true, g, conn }
+    }
+
+    #[inline(always)]
+    fn add_logit(&self, flip_idx: u8, pat_orig: u32, use_pat: bool) -> f32 {
+        if !self.enabled {
+            return 0.0;
+        }
+        let mut p = self.g[flip_idx as usize];
+        if use_pat && pat_orig != NONE {
+            p += self.conn[(pat_orig as usize) % P3];
+        }
+        p
+    }
+
+    fn fold_into(&self, nb: usize, no_slots: usize, fg: &mut [f32], ftor: &mut [f32]) {
+        if !self.enabled {
+            return;
+        }
+        let gl = fg.len() / nb;
+        let tol = ftor.len() / nb;
+        for b in 0..nb {
+            for i in 0..18 {
+                fg[b * gl + i] += self.g[i];
+            }
+            for cls in 0..no_slots {
+                let row = &mut ftor[b * tol + cls * P3..b * tol + (cls + 1) * P3];
+                for (dst, &p) in row.iter_mut().zip(&self.conn) {
+                    *dst += p;
+                }
+            }
+        }
+    }
+}
+
+#[inline]
+fn tbst_score_cp(sc: i16) -> Option<i32> {
+    if sc == crate::gamedata::NO_SCORE { None } else { Some(titanium::ttcodec::dec_score(sc)) }
+}
+
+#[inline]
+fn should_filter_score(score_cp: Option<i32>, filter_losing_cp: Option<i32>) -> bool {
+    filter_losing_cp.is_some_and(|lim| score_cp.is_some_and(|s| s <= lim))
+}
+
+fn folded_head_bytes(k3c: bool, use_pat: bool, no_slots: usize, parts: [&[f32]; 4], prior: &HcePrior) -> Vec<u8> {
+    if !prior.enabled {
+        return head_bytes(k3c, use_pat, parts);
+    }
+    let nb = PB.get().map(|v| v[0]).unwrap_or(1).max(1);
+    let mut fg = parts[1].to_vec();
+    let mut ftor = parts[3].to_vec();
+    prior.fold_into(nb, no_slots, &mut fg, &mut ftor);
+    head_bytes(k3c, use_pat, [parts[0], &fg, parts[2], &ftor])
+}
+
 #[allow(clippy::too_many_arguments)]
-fn grad_one(s: &S, kpool: &[(u8, u16)], ring: &[u64; 49], k3c: bool, use_pat: bool, prm: (&[f32], &[f32], &[f32], &[f32]), w: (f32, f32), inv_n: f32, gr: &mut Grad) {
+fn grad_one(s: &S, kpool: &[(u8, u16)], ring: &[u64; 49], k3c: bool, use_pat: bool, prm: (&[f32], &[f32], &[f32], &[f32]), prior: &HcePrior, w: (f32, f32), inv_n: f32, gr: &mut Grad) {
     let (bias, g, td, tor) = prm;
     let Some(lab) = expand(s, kpool, ring, k3c, use_pat, &mut gr.sc) else { return };
     let [ob, og, otd, oto] = gr.sc.off;
@@ -397,12 +488,17 @@ fn grad_one(s: &S, kpool: &[(u8, u16)], ring: &[u64; 49], k3c: bool, use_pat: bo
         if let Some(&si) = x.sv.get(i) {
             v += g[og + si as usize];
         }
+        let mut po = NONE;
         if !td.is_empty() {
             let [d, o] = x.pv[i];
+            po = o;
             v += td[otd + d as usize];
             if o != NONE {
                 v += tor[oto + o as usize];
             }
+        }
+        if prior.enabled {
+            v += prior.add_logit(m[1], po, use_pat);
         }
         if let Some(rr) = x.rv.get(i) {
             for &q in rr {
@@ -742,6 +838,43 @@ pub fn run(args: &[String]) -> ExitCode {
         }
     };
     let see_prior: f32 = arg(args, "--see-prior").and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let filter_losing_cp: Option<i32> = match arg(args, "--filter-losing-cp") {
+        Some(v) => match v.parse() {
+            Ok(n) => Some(n),
+            Err(_) => {
+                eprintln!("bad --filter-losing-cp {v}");
+                return ExitCode::from(2);
+            }
+        },
+        None => None,
+    };
+    let use_residual_hce = args.iter().any(|a| a == "--residual-hce");
+    if exp.is_none() && (filter_losing_cp.is_some() || use_residual_hce) {
+        eprintln!("--filter-losing-cp / --residual-hce requires --experiment NAME (LAWS A12)");
+        return ExitCode::from(2);
+    }
+    if use_residual_hce && (!use_pat || !k3c || use_ring || see_mode != 0) {
+        eprintln!("--residual-hce needs --pat k3c without --ring / --see");
+        return ExitCode::from(2);
+    }
+    if use_residual_hce && arg(args, "--init").is_some() {
+        eprintln!("--residual-hce learns residuals from 0 over the HCE prior (preserving exact prior on unseen 3x3 patterns); omit --init");
+        return ExitCode::from(2);
+    }
+    let prior = if use_residual_hce {
+        let cap1 = arg(args, "--hce-cap1").and_then(|v| v.parse().ok()).unwrap_or(0.60);
+        let cap2 = arg(args, "--hce-cap2").and_then(|v| v.parse().ok()).unwrap_or(0.04);
+        let clone = arg(args, "--hce-clone").and_then(|v| v.parse().ok()).unwrap_or(0.40);
+        let conn1 = arg(args, "--hce-conn1").and_then(|v| v.parse().ok()).unwrap_or(0.10);
+        let conn2 = arg(args, "--hce-conn2").and_then(|v| v.parse().ok()).unwrap_or(0.05);
+        println!("residual-hce prior ON (folded into TPOL6 on export): cap1={cap1} cap2={cap2} clone={clone} conn1={conn1} conn2={conn2}");
+        HcePrior::new(cap1, cap2, clone, conn1, conn2)
+    } else {
+        HcePrior::disabled()
+    };
+    if let Some(lim) = filter_losing_cp {
+        println!("filter-losing-cp ON: skipping game/tbst moves with mover score <= {lim} cp");
+    }
     if see_mode != 0 && (use_ring || !k3c) {
         eprintln!("--see needs --pat k3c and cannot combine with --ring");
         return ExitCode::from(2);
@@ -759,6 +892,7 @@ pub fn run(args: &[String]) -> ExitCode {
 
     let mut ss: Vec<S> = Vec::new();
     let mut kpool: Vec<(u8, u16)> = Vec::new();
+    let (mut filtered_n, mut filtered_val_n) = (0usize, 0usize);
     // games: every played move is a hard label; val = game pair % 10 == 0
     let mut ml = MoveList::new();
     for f in &files {
@@ -797,12 +931,22 @@ pub fn run(args: &[String]) -> ExitCode {
                         continue;
                     }
                     let Some(played) = titanium::ttcodec::decode_move(&b, code) else { break };
-                    let best = labels.get(pi).and_then(|&(lc, _)| titanium::ttcodec::decode_move(&b, lc & 0x3ff));
+                    let (best, sc_cp) = match labels.get(pi) {
+                        Some(&(lc, sc)) => (titanium::ttcodec::decode_move(&b, lc & 0x3ff), tbst_score_cp(sc)),
+                        None => (None, None),
+                    };
                     b.legal_moves_dedup_into(&mut ml);
                     if let Some(bm) = best.filter(|m| !m.is_pass()) {
                         if ml.len() >= 2 {
-                            ss.push(S { own: b.me(), opp: b.opp(), from: bm.from, to: bm.to, kind: 0, sel: 255, kn: 0, val, ko: 0, aw: 1.0, up: 0 });
-                            got += 1;
+                            if should_filter_score(sc_cp, filter_losing_cp) {
+                                filtered_n += 1;
+                                if val {
+                                    filtered_val_n += 1;
+                                }
+                            } else {
+                                ss.push(S { own: b.me(), opp: b.opp(), from: bm.from, to: bm.to, kind: 0, sel: 255, kn: 0, val, ko: 0, aw: 1.0, up: 0 });
+                                got += 1;
+                            }
                         }
                     }
                     b = b.make(played);
@@ -832,6 +976,13 @@ pub fn run(args: &[String]) -> ExitCode {
                 };
                 b.legal_moves_dedup_into(&mut ml);
                 if ml.len() < 2 {
+                    continue;
+                }
+                if should_filter_score(r.score, filter_losing_cp) {
+                    filtered_n += 1;
+                    if val {
+                        filtered_val_n += 1;
+                    }
                     continue;
                 }
                 // A move after which the game went better than its own score promised gets more weight, a move
@@ -876,6 +1027,14 @@ pub fn run(args: &[String]) -> ExitCode {
             adv_sum / adv_n as f64,
             adv_abs / adv_n as f64,
             100.0 * adv_clipped as f64 / adv_n as f64
+        );
+    }
+    if let Some(lim) = filter_losing_cp {
+        let tot = filtered_n + ss.len();
+        eprintln!(
+            "filter-losing-cp <= {lim}: skipped {filtered_n} of {tot} candidate game moves ({:.1}%, val skipped {filtered_val_n}), kept {}",
+            100.0 * filtered_n as f64 / tot.max(1) as f64,
+            ss.len()
         );
     }
     let n_games = ss.len();
@@ -1034,12 +1193,17 @@ pub fn run(args: &[String]) -> ExitCode {
             if let Some(&si) = x.sv.get(i) {
                 z += g[og + si as usize];
             }
+            let mut po = NONE;
             if !td.is_empty() {
                 let [d, o] = x.pv[i];
+                po = o;
                 z += td[otd + d as usize];
                 if o != NONE {
                     z += tor[oto + o as usize];
                 }
+            }
+            if prior.enabled {
+                z += prior.add_logit(m[1], po, use_pat);
             }
             if let Some(rr) = x.rv.get(i) {
                 for &q in rr {
@@ -1198,7 +1362,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     if ep0 == 0 {
         // a best snapshot exists from the first second on (the start weights), however short the run (LAWS A14)
-        if let Err(e) = write_atomic(&ob, &head_bytes(k3c, use_pat, [&best.1, &best.2, &best.3, &best.4])) {
+        if let Err(e) = write_atomic(&ob, &folded_head_bytes(k3c, use_pat, no_slots, [&best.1, &best.2, &best.3, &best.4], &prior)) {
             eprintln!("policy2: {ob}: {e}");
             return ExitCode::from(1);
         }
@@ -1278,7 +1442,7 @@ pub fn run(args: &[String]) -> ExitCode {
         let trr = &btr[..];
         std::thread::scope(|scp| {
             for ti in 0..threads {
-                let (grs, start_b, done_b, cur, pp) = (&grs, &start_b, &done_b, &cur, &pp);
+                let (grs, start_b, done_b, cur, pp, prior_ref) = (&grs, &start_b, &done_b, &cur, &pp, &prior);
                 let (kp, rg, ssr) = (&bkp[..], &ring, &bss[..]);
                 scp.spawn(move || loop {
                     start_b.wait();
@@ -1302,7 +1466,7 @@ pub fn run(args: &[String]) -> ExitCode {
                     {
                         let mut gr = grs[ti].lock().unwrap();
                         for &si in part {
-                            grad_one(&ssr[si as usize], kp, rg, k3c, use_pat, prm, (games_w, kata_w), inv_n, &mut gr);
+                            grad_one(&ssr[si as usize], kp, rg, k3c, use_pat, prm, prior_ref, (games_w, kata_w), inv_n, &mut gr);
                         }
                     }
                     done_b.wait();
@@ -1440,7 +1604,7 @@ pub fn run(args: &[String]) -> ExitCode {
             best.4.clone_from(&xto);
             best.5 = ep + 1;
             if let Some(p) = &out_bin {
-                match write_atomic(p, &head_bytes(k3c, use_pat, [&best.1, &best.2, &best.3, &best.4])) {
+                match write_atomic(p, &folded_head_bytes(k3c, use_pat, no_slots, [&best.1, &best.2, &best.3, &best.4], &prior)) {
                     Ok(()) => println!("  saved best (epoch {}, score {best_saved:.6}) -> {p}", ep + 1),
                     Err(e) => eprintln!("  {p}: {e}"),
                 }
@@ -1473,7 +1637,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     println!("best epoch {} (val score {:.6}, --stop-on {})", best.5, best.0, stop_on);
     if let Some(p) = &out_bin {
-        let o = head_bytes(k3c, use_pat, [&best.1, &best.2, &best.3, &best.4]);
+        let o = folded_head_bytes(k3c, use_pat, no_slots, [&best.1, &best.2, &best.3, &best.4], &prior);
         match write_atomic(p, &o) {
             Ok(()) => println!("wrote {p} ({} B, best epoch {})", o.len(), best.5),
             Err(e) => {
@@ -1571,6 +1735,88 @@ mod tests {
                     1 + best
                 };
                 assert_eq!(oi_fast, oi_ref, "mismatch on move {m:?} me={me:#x} opp={opp:#x}");
+            }
+        }
+    }
+
+    #[test]
+    fn d1684_losing_score_filter_matches_threshold() {
+        assert_eq!(tbst_score_cp(crate::gamedata::NO_SCORE), None);
+        assert_eq!(tbst_score_cp(titanium::ttcodec::enc_score(-500)), Some(-500));
+        let mate_loss = -(titanium::search::MATE - 50);
+        assert_eq!(tbst_score_cp(titanium::ttcodec::enc_score(mate_loss)), Some(mate_loss));
+        assert!(!should_filter_score(None, Some(-500)));
+        assert!(!should_filter_score(Some(-499), Some(-500)));
+        assert!(should_filter_score(Some(-500), Some(-500)));
+        assert!(should_filter_score(Some(mate_loss), Some(-500)));
+        assert!(!should_filter_score(Some(mate_loss), None));
+    }
+
+    #[test]
+    fn d1684_folded_tpol6_matches_residual_plus_prior_in_engine() {
+        let ring = ring1();
+        let prior = HcePrior::new(0.60, 0.04, 0.40, 0.10, 0.05);
+        let nb = 2usize;
+        let (sl, gl, tdl, tol) = (SLOTS, NSCAL, 18 * P3, 9 * P3);
+        let mut bias = vec![0.0f32; nb * sl];
+        let mut g = vec![0.0f32; nb * gl];
+        let td = vec![0.0f32; nb * tdl];
+        let tor = vec![0.0f32; nb * tol];
+        for i in 0..bias.len() {
+            bias[i] = ((i % 13) as f32 - 6.0) * 0.03;
+        }
+        for i in 0..g.len() {
+            g[i] = ((i % 7) as f32 - 3.0) * 0.04;
+        }
+        let mut x: u64 = 0x517C_C1B7_2722_0A95;
+        let mut fg = g.clone();
+        let mut ftor = tor.clone();
+        prior.fold_into(nb, 9, &mut fg, &mut ftor);
+        // Serialize exact TPOL6 header without touching global PB
+        let mut raw = b"TPOL6\0\0\0".to_vec();
+        raw.extend_from_slice(&0u32.to_le_bytes());
+        raw.extend_from_slice(&(nb as u32).to_le_bytes());
+        for k in 0..nb {
+            for (part, n) in [(&bias[..], sl), (&fg[..], gl), (&td[..], tdl), (&ftor[..], tol)] {
+                for v in &part[k * n..(k + 1) * n] {
+                    raw.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        let eng_pol = titanium::policy::Policy::from_bytes(&raw).expect("parse folded TPOL6");
+        let mut ml = MoveList::new();
+        for _ in 0..300 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let occ = x & FULL49;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let me = occ & x;
+            let opp = occ & !me;
+            if me == 0 || opp == 0 || (me | opp) == FULL49 {
+                continue;
+            }
+            let b = Board::from_occ(me, opp, 0, 0);
+            b.legal_moves_dedup_into(&mut ml);
+            let e = b.empty().count_ones() as usize;
+            let bk = (e * nb / 50).min(nb - 1);
+            let (ob, og, _otd, _oto) = (bk * sl, bk * gl, bk * tdl, bk * tol);
+            for m in ml.iter() {
+                let f = feats(&b, m, &ring);
+                let pv = patidx(&b, m, true);
+                let mut ref_z = bias[ob + f[0] as usize] + g[og + f[1] as usize] + g[og + f[2] as usize];
+                if f[3] != 255 {
+                    ref_z += g[og + f[3] as usize];
+                }
+                ref_z += prior.add_logit(f[1], pv[1], true);
+                let eng_z = eng_pol.logit(&b, m);
+                // tor is quantized to i8 (max_abs / 127 <= 0.04 for max_abs = 4.0)
+                assert!(
+                    (ref_z - eng_z).abs() <= 0.035,
+                    "parity mismatch ref={ref_z:.4} eng={eng_z:.4} move={m:?}"
+                );
             }
         }
     }
@@ -1884,7 +2130,7 @@ pub fn run_rl(args: &[String]) -> ExitCode {
                                 let zr = if res == 2 { 0.5 } else if res == turn { 1.0 } else { 0.0 };
                                 let s = S { own, opp, from, to, kind: 0, sel: 255, kn: 0, val: false, ko: 0, aw: zr - 0.5, up: 0 };
                                 if s.aw != 0.0 {
-                                    grad_one(&s, &[], ring, true, true, prm, (1.0, 0.0), 1.0, &mut gr);
+                                    grad_one(&s, &[], ring, true, true, prm, &HcePrior::disabled(), (1.0, 0.0), 1.0, &mut gr);
                                     gr.touched.clear();
                                     gr.touched_o.clear();
                                 }

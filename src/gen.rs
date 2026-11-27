@@ -38,9 +38,33 @@ use std::sync::Mutex;
 
 
 use titanium::nnue::Nnue;
+use titanium::search::{IterSnap, SearchResult, StopReason, MATE};
 use titanium::{Board, Move, MoveList, SearchLimits, Searcher};
 
+const MATE_BOUND: i32 = MATE - 2000;
+
 use crate::dag::{move_text, seq_child, seq_code, seq_root, SeqDag};
+
+/// Guard `.tbst`/`.tgam` training labels against partial-iteration phantom mates (`D1713`).
+/// When a node/time-capped search aborts mid-iteration with a mate claim (`|score| >= MATE_BOUND`),
+/// fall back to the newest prior completed `IterSnap` (if non-mate or proven within its depth horizon),
+/// or emit `NO_SCORE` so `ti data games-tdat` omits the position rather than writing an unverified proof.
+fn safe_gen_score(res: &SearchResult) -> i16 {
+    if res.score.abs() < MATE_BOUND || matches!(res.stopped_by, None | Some(StopReason::Completed)) {
+        return titanium::ttcodec::enc_score(res.score);
+    }
+    let completed = &res.iters[..res.iters.len().saturating_sub(1)];
+    for snap in completed.iter().rev() {
+        if snap.score.abs() < MATE_BOUND {
+            return titanium::ttcodec::enc_score(snap.score);
+        }
+        let plies = (MATE - snap.score.abs()).max(0) as u32;
+        if u32::from(snap.depth) >= plies {
+            return titanium::ttcodec::enc_score(snap.score);
+        }
+    }
+    crate::gamedata::NO_SCORE
+}
 
 /// Edge text of a move as the position DAG stores it (clone source normalised by the engine's move decoder).
 pub(crate) fn edge_text(b: &Board, m: Move) -> String {
@@ -372,7 +396,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                             let first = searcher.search_bz(&b, &limits);
                             cnt.searches.fetch_add(1, Ordering::Relaxed);
                             let Some(m0) = first.best else { break };
-                            let top: Option<(Move, i64)> = Some((m0, first.score as i64));
+                            let top: Option<(Move, i16)> = Some((m0, safe_gen_score(&first)));
                             cnt.plies.fetch_add(1, Ordering::Relaxed);
                             let (mv, r) = if !played_here.contains_key(&seq_code(&b, m0)) {
                                 cnt.best_new.fetch_add(1, Ordering::Relaxed);
@@ -433,9 +457,9 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                             h = seq_child(h, code);
                             // best-move label = the engine's own first choice and its 5k score, whether or not novelty made it
                             // play another move (goes to the .tbst file); the .tgam holds what was played (the game line).
-                            let (tm, ts) = top.unwrap_or((mv, r.score as i64));
-                            best_bin.push((titanium::ttcodec::move_code(tm), titanium::ttcodec::enc_score(ts as i32)));
-                            plies_bin.push((titanium::ttcodec::move_code(mv) | ((r.depth as u16).min(63) << 10), titanium::ttcodec::enc_score(r.score as i32)));
+                            let (tm, ts) = top.unwrap_or_else(|| (mv, safe_gen_score(&r)));
+                            best_bin.push((titanium::ttcodec::move_code(tm), ts));
+                            plies_bin.push((titanium::ttcodec::move_code(mv) | ((r.depth as u16).min(63) << 10), safe_gen_score(&r)));
                             played.push(mv);
                             b = b.make(mv);
                             ply += 1;
@@ -524,4 +548,86 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     }
     eprintln!("gen: done {} games -> {stem}.tgam + {stem}.tbst in {:.0}s on {threads} thread(s)", done.load(Ordering::Relaxed), t0.elapsed().as_secs_f64());
     ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod gen_mate_guard_tests {
+    use super::*;
+    use titanium::ttcodec::{dec_score, enc_score};
+
+    fn snap(depth: u8, score: i32) -> IterSnap {
+        IterSnap { depth, score, ..IterSnap::default() }
+    }
+
+    #[test]
+    fn normal_cp_on_node_cap_is_kept() {
+        let r = SearchResult {
+            score: 245,
+            depth: 8,
+            stopped_by: Some(StopReason::Nodes),
+            iters: vec![snap(7, 210), snap(8, 245)],
+            ..SearchResult::default()
+        };
+        assert_eq!(safe_gen_score(&r), enc_score(245));
+        assert_eq!(dec_score(safe_gen_score(&r)), 245);
+    }
+
+    #[test]
+    fn completed_mate_is_kept() {
+        let r = SearchResult {
+            score: MATE - 3,
+            depth: 3,
+            stopped_by: Some(StopReason::Completed),
+            iters: vec![snap(3, MATE - 3)],
+            ..SearchResult::default()
+        };
+        assert_eq!(safe_gen_score(&r), enc_score(MATE - 3));
+        let r_none = SearchResult { score: -(MATE - 2), stopped_by: None, ..SearchResult::default() };
+        assert_eq!(safe_gen_score(&r_none), enc_score(-(MATE - 2)));
+    }
+
+    #[test]
+    fn partial_mate_falls_back_to_prior_completed_cp() {
+        let r = SearchResult {
+            score: -(MATE - 12),
+            depth: 26,
+            stopped_by: Some(StopReason::Nodes),
+            iters: vec![snap(20, -1850), snap(26, -(MATE - 12))],
+            ..SearchResult::default()
+        };
+        assert_eq!(safe_gen_score(&r), enc_score(-1850));
+        assert_eq!(dec_score(safe_gen_score(&r)), -1850);
+    }
+
+    #[test]
+    fn partial_mate_without_safe_prior_returns_no_score() {
+        let r = SearchResult {
+            score: -(MATE - 12),
+            depth: 6,
+            stopped_by: Some(StopReason::Nodes),
+            iters: vec![snap(5, -(MATE - 14)), snap(6, -(MATE - 12))],
+            ..SearchResult::default()
+        };
+        assert_eq!(safe_gen_score(&r), crate::gamedata::NO_SCORE);
+        let single = SearchResult {
+            score: MATE - 10,
+            depth: 4,
+            stopped_by: Some(StopReason::Time),
+            iters: vec![snap(4, MATE - 10)],
+            ..SearchResult::default()
+        };
+        assert_eq!(safe_gen_score(&single), crate::gamedata::NO_SCORE);
+    }
+
+    #[test]
+    fn prior_completed_horizon_proven_mate_is_kept() {
+        let r = SearchResult {
+            score: -(MATE - 3),
+            depth: 8,
+            stopped_by: Some(StopReason::Nodes),
+            iters: vec![snap(4, -(MATE - 3)), snap(8, -(MATE - 3))],
+            ..SearchResult::default()
+        };
+        assert_eq!(safe_gen_score(&r), enc_score(-(MATE - 3)));
+    }
 }

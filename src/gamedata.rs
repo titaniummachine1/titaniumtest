@@ -28,7 +28,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::hash::{Hash, Hasher};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::process::ExitCode;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -3402,7 +3402,15 @@ pub fn run_diff(args: &[String]) -> ExitCode {
         }
         let rows = la / REC as u64;
         let (mut ra, mut rb) = (BufReader::with_capacity(1 << 22, File::open(&base).map_err(|e| e.to_string())?), BufReader::with_capacity(1 << 22, File::open(&new).map_err(|e| e.to_string())?));
-        let mut body: Vec<u8> = Vec::new();
+        // LAWS A16: stream the diff body to {out}.tmp; header rewritten at the end
+        let tmp = format!("{out}.tmp");
+        let mut diff_out = {
+            let mut w = BufWriter::with_capacity(1 << 22, File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?);
+            w.write_all(TDIF_MAGIC).map_err(|e| e.to_string())?;
+            w.write_all(&1u32.to_le_bytes()).map_err(|e| e.to_string())?;
+            w.write_all(&[0u8; 32]).map_err(|e| e.to_string())?;
+            w
+        };
         let (mut ha, mut hb, mut changed, mut words) = (0xcbf2_9ce4_8422_2325u64, 0xcbf2_9ce4_8422_2325u64, 0u64, 0u64);
         let (mut a, mut b) = (vec![0u8; REC * 65536], vec![0u8; REC * 65536]);
         let mut row = 0u64;
@@ -3423,11 +3431,11 @@ pub fn run_diff(args: &[String]) -> ExitCode {
                         mask |= 1 << w;
                     }
                 }
-                body.extend_from_slice(&((row + i as u64) as u32).to_le_bytes());
-                body.extend_from_slice(&mask.to_le_bytes());
+                diff_out.write_all(&((row + i as u64) as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+                diff_out.write_all(&mask.to_le_bytes()).map_err(|e| e.to_string())?;
                 for w in 0..WORDS {
                     if mask & (1 << w) != 0 {
-                        body.extend_from_slice(&y[w * 4..w * 4 + 4]);
+                        diff_out.write_all(&y[w * 4..w * 4 + 4]).map_err(|e| e.to_string())?;
                         words += 1;
                     }
                 }
@@ -3435,18 +3443,21 @@ pub fn run_diff(args: &[String]) -> ExitCode {
             }
             row += n as u64;
         }
-        let mut f = BufWriter::new(File::create(&out).map_err(|e| format!("{out}: {e}"))?);
-        f.write_all(TDIF_MAGIC).map_err(|e| e.to_string())?;
-        for v in [1u64.to_le_bytes()[..4].to_vec(), rows.to_le_bytes().to_vec(), ha.to_le_bytes().to_vec(), hb.to_le_bytes().to_vec(), changed.to_le_bytes().to_vec()] {
-            f.write_all(&v).map_err(|e| e.to_string())?;
-        }
-        f.write_all(&body).map_err(|e| e.to_string())?;
-        f.flush().map_err(|e| e.to_string())?;
+        diff_out.flush().map_err(|e| e.to_string())?;
+        diff_out.seek(SeekFrom::Start(8)).map_err(|e| e.to_string())?;
+        diff_out.write_all(&rows.to_le_bytes()).map_err(|e| e.to_string())?;
+        diff_out.write_all(&ha.to_le_bytes()).map_err(|e| e.to_string())?;
+        diff_out.write_all(&hb.to_le_bytes()).map_err(|e| e.to_string())?;
+        diff_out.write_all(&changed.to_le_bytes()).map_err(|e| e.to_string())?;
+        diff_out.flush().map_err(|e| e.to_string())?;
+        drop(diff_out);
+        fs::rename(&tmp, &out).map_err(|e| e.to_string())?;
+        let dlen = fs::metadata(&out).map(|m| m.len()).unwrap_or(0);
         Ok(format!(
             "data diff: {base} [fnv {ha:016X}] -> {new} [fnv {hb:016X}]: {rows} rows, {changed} changed ({:.2}%), {words} words, diff {out} = {} B ({:.1}% of the full file)",
             100.0 * changed as f64 / rows.max(1) as f64,
-            body.len() + 40,
-            100.0 * (body.len() + 40) as f64 / la.max(1) as f64
+            dlen,
+            100.0 * dlen as f64 / la.max(1) as f64
         ))
     };
     match r() {
@@ -3647,7 +3658,22 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
         // base scan: cp -> LTC score, relabel_src -> 5; every other byte stays, so cp5k / proof_kind / outcome survive
         let mut rd = BufReader::with_capacity(1 << 22, File::open(&path).map_err(|e| format!("{path}: {e}"))?);
         let mut buf = vec![0u8; REC * 65536];
-        let mut body: Vec<u8> = Vec::new();
+        // LAWS A16: the diff body is streamed to the .tmp as it is produced; only the 40-byte header is rewritten at the end
+        let mut diff_out: Option<(String, BufWriter<File>, String)> = if !dry {
+            match &out {
+                Some(o) => {
+                    let tmp = format!("{o}.tmp");
+                    let mut w = BufWriter::with_capacity(1 << 22, File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?);
+                    w.write_all(TDIF_MAGIC).map_err(|e| e.to_string())?;
+                    w.write_all(&1u32.to_le_bytes()).map_err(|e| e.to_string())?;
+                    w.write_all(&[0u8; 32]).map_err(|e| e.to_string())?;
+                    Some((tmp, w, o.clone()))
+                }
+                None => None,
+            }
+        } else {
+            None
+        };
         let (mut ha, mut hb) = (0xcbf2_9ce4_8422_2325u64, 0xcbf2_9ce4_8422_2325u64);
         let (mut matched, mut relabelled, mut unchanged, mut skipped_pk, mut skipped_cp, mut dbig) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
         let mut dsum = 0f64;
@@ -3684,11 +3710,13 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
                 }
                 x[20..24].copy_from_slice(&new.to_le_bytes());
                 x[43] = LTC_SRC;
-                body.extend_from_slice(&(row + i as u64).to_le_bytes()[..4]);
-                body.extend_from_slice(&mask.to_le_bytes());
-                for w in 0..WORDS {
-                    if mask & (1 << w) != 0 {
-                        body.extend_from_slice(&x[w * 4..w * 4 + 4]);
+                if let Some((_, w, _)) = &mut diff_out {
+                    w.write_all(&(row + i as u64).to_le_bytes()[..4]).map_err(|e| e.to_string())?;
+                    w.write_all(&mask.to_le_bytes()).map_err(|e| e.to_string())?;
+                    for wd in 0..WORDS {
+                        if mask & (1 << wd) != 0 {
+                            w.write_all(&x[wd * 4..wd * 4 + 4]).map_err(|e| e.to_string())?;
+                        }
                     }
                 }
                 dsum += (new - old).abs() as f64;
@@ -3700,19 +3728,16 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
             hb = fnv_step(hb, &buf[..n * REC]);
             row += n as u64;
         }
-        if let Some(o) = &out {
-            if !dry {
-                let tmp = format!("{o}.tmp");
-                let mut w = BufWriter::with_capacity(1 << 22, File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?);
-                w.write_all(TDIF_MAGIC).map_err(|e| e.to_string())?;
-                for v in [1u32.to_le_bytes().to_vec(), rows.to_le_bytes().to_vec(), ha.to_le_bytes().to_vec(), hb.to_le_bytes().to_vec(), relabelled.to_le_bytes().to_vec()] {
-                    w.write_all(&v).map_err(|e| e.to_string())?;
-                }
-                w.write_all(&body).map_err(|e| e.to_string())?;
-                w.flush().map_err(|e| e.to_string())?;
-                drop(w);
-                fs::rename(&tmp, o).map_err(|e| e.to_string())?;
-            }
+        if let Some((tmp, mut w, o)) = diff_out {
+            w.flush().map_err(|e| e.to_string())?;
+            w.seek(SeekFrom::Start(8)).map_err(|e| e.to_string())?;
+            w.write_all(&rows.to_le_bytes()).map_err(|e| e.to_string())?;
+            w.write_all(&ha.to_le_bytes()).map_err(|e| e.to_string())?;
+            w.write_all(&hb.to_le_bytes()).map_err(|e| e.to_string())?;
+            w.write_all(&relabelled.to_le_bytes()).map_err(|e| e.to_string())?;
+            w.flush().map_err(|e| e.to_string())?;
+            drop(w);
+            fs::rename(&tmp, &o).map_err(|e| e.to_string())?;
         }
         let mean = if relabelled == 0 { 0.0 } else { dsum / relabelled as f64 };
         let s = format!(
@@ -3902,7 +3927,15 @@ pub fn run_proof_upgrade(args: &[String]) -> ExitCode {
         let cut = rows - tail;
         let mut ra = BufReader::with_capacity(1 << 22, File::open(&base).map_err(|e| e.to_string())?);
         let (mut ha, mut hb) = (0xcbf2_9ce4_8422_2325u64, 0xcbf2_9ce4_8422_2325u64);
-        let mut body: Vec<u8> = Vec::new();
+        // LAWS A16: stream the diff body to {out}.tmp as rows are changed; header rewritten at the end
+        let tmp = format!("{out}.tmp");
+        let mut diff_out = {
+            let mut w = BufWriter::with_capacity(1 << 22, File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?);
+            w.write_all(TDIF_MAGIC).map_err(|e| e.to_string())?;
+            w.write_all(&1u32.to_le_bytes()).map_err(|e| e.to_string())?;
+            w.write_all(&[0u8; 32]).map_err(|e| e.to_string())?;
+            w
+        };
         let mut conflicts = String::from("row\tkey\told_cp\told_outcome\tnew_cp\n");
         let mut hit: HashSet<u64> = HashSet::new();
         let (mut matched, mut upgraded, mut agree_old, mut conflict_old, mut outcome_flip, mut changed, mut tail_hits) = (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
@@ -3950,11 +3983,11 @@ pub fn run_proof_upgrade(args: &[String]) -> ExitCode {
                             mask |= 1 << w;
                         }
                     }
-                    body.extend_from_slice(&(ri as u32).to_le_bytes());
-                    body.extend_from_slice(&mask.to_le_bytes());
+                    diff_out.write_all(&(ri as u32).to_le_bytes()).map_err(|e| e.to_string())?;
+                    diff_out.write_all(&mask.to_le_bytes()).map_err(|e| e.to_string())?;
                     for w in 0..WORDS {
                         if mask & (1 << w) != 0 {
-                            body.extend_from_slice(&x[w * 4..w * 4 + 4]);
+                            diff_out.write_all(&x[w * 4..w * 4 + 4]).map_err(|e| e.to_string())?;
                         }
                     }
                     changed += 1;
@@ -3963,16 +3996,14 @@ pub fn run_proof_upgrade(args: &[String]) -> ExitCode {
             hb = fnv_step(hb, &buf[..n * REC]);
             row += n as u64;
         }
-        let tmp = format!("{out}.tmp");
-        {
-            let mut f = BufWriter::new(File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?);
-            f.write_all(TDIF_MAGIC).map_err(|e| e.to_string())?;
-            for v in [1u32.to_le_bytes().to_vec(), rows.to_le_bytes().to_vec(), ha.to_le_bytes().to_vec(), hb.to_le_bytes().to_vec(), changed.to_le_bytes().to_vec()] {
-                f.write_all(&v).map_err(|e| e.to_string())?;
-            }
-            f.write_all(&body).map_err(|e| e.to_string())?;
-            f.flush().map_err(|e| e.to_string())?;
-        }
+        diff_out.flush().map_err(|e| e.to_string())?;
+        diff_out.seek(SeekFrom::Start(8)).map_err(|e| e.to_string())?;
+        diff_out.write_all(&rows.to_le_bytes()).map_err(|e| e.to_string())?;
+        diff_out.write_all(&ha.to_le_bytes()).map_err(|e| e.to_string())?;
+        diff_out.write_all(&hb.to_le_bytes()).map_err(|e| e.to_string())?;
+        diff_out.write_all(&changed.to_le_bytes()).map_err(|e| e.to_string())?;
+        diff_out.flush().map_err(|e| e.to_string())?;
+        drop(diff_out);
         fs::rename(&tmp, &out).map_err(|e| e.to_string())?;
         fs::write(format!("{report}.old_conflicts.tsv"), &conflicts).map_err(|e| e.to_string())?;
         let s = format!(
@@ -4137,6 +4168,92 @@ pub fn run_split(args: &[String]) -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!("data split: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+
+/// D1700: `ti data keys --out FILE [--zx "a.zxlabels.tsv,b"] [--tsv FILE] [--tdat STEM]` — the exclusion key set
+/// for the global proof queue: every searched position listed in a zxlabels/tsv (cols 0,1) and every proven dataset
+/// row (proof_kind != 0 or |cp| >= 98000). One 16-hex pos_key per line, sorted, deduped.
+pub fn run_keys(args: &[String]) -> ExitCode {
+    let f = crate::flag_str;
+    let Some(out) = f(args, "--out") else {
+        eprintln!("usage: ti data keys --out FILE [--zx \"a.zxlabels.tsv,b\"] [--tsv FILE] [--tdat STEM] [--all] [--d4]");
+        return ExitCode::FAILURE;
+    };
+    fn read_pos_tsv(p: &str, set: &mut HashSet<u64>, n: &mut u64, d4: bool) -> Result<(), String> {
+        let txt = fs::read_to_string(p).map_err(|e| format!("{p}: {e}"))?;
+        for line in txt.lines().skip(1) {
+            let c: Vec<&str> = line.split('\t').collect();
+            if c.len() < 2 {
+                continue;
+            }
+            let (Ok(o0), Ok(o1)) = (u64::from_str_radix(c[0].trim(), 16), u64::from_str_radix(c[1].trim(), 16)) else {
+                continue;
+            };
+            set.insert(if d4 { d4_key(o0, o1, 0) } else { pos_key(o0, o1, 0) });
+            *n += 1;
+        }
+        Ok(())
+    }
+    let all_rows = crate::has_flag(args, "--all");
+    let d4 = crate::has_flag(args, "--d4");
+    let r = || -> Result<String, String> {
+        let mut set: HashSet<u64> = HashSet::new();
+        let mut n_tsv = 0u64;
+        if let Some(spec) = f(args, "--zx") {
+            for p in spec.split(',').filter(|s| !s.is_empty()) {
+                read_pos_tsv(p, &mut set, &mut n_tsv, d4)?;
+            }
+        }
+        if let Some(p) = f(args, "--tsv") {
+            read_pos_tsv(&p, &mut set, &mut n_tsv, d4)?;
+        }
+        let mut n_proven = 0u64;
+        if let Some(t) = f(args, "--tdat") {
+            let p = if t.ends_with(".tdat") { t } else { format!("{t}.tdat") };
+            let l = fs::metadata(&p).map(|m| m.len()).map_err(|e| format!("{p}: {e}"))?;
+            if l % REC as u64 != 0 {
+                return Err(format!("{p}: size {l} is not a multiple of {REC}"));
+            }
+            let mut rd = BufReader::with_capacity(1 << 22, File::open(&p).map_err(|e| format!("{p}: {e}"))?);
+            let mut buf = vec![0u8; REC * 65536];
+            let rows = l / REC as u64;
+            let mut row = 0u64;
+            while row < rows {
+                let n = ((rows - row) as usize).min(65536);
+                rd.read_exact(&mut buf[..n * REC]).map_err(|e| e.to_string())?;
+                for c in buf[..n * REC].chunks_exact(REC) {
+                    let r = Rec::from_bytes(c);
+                    if all_rows || r.proof_kind != 0 || r.cp.abs() >= 98_000.0 {
+                        set.insert(if d4 { d4_key(r.occ0, r.occ1, r.stm) } else { pos_key(r.occ0, r.occ1, 0) });
+                        n_proven += 1;
+                    }
+                }
+                row += n as u64;
+            }
+        }
+        let mut v: Vec<u64> = set.into_iter().collect();
+        v.sort_unstable();
+        let mut w = BufWriter::with_capacity(1 << 22, File::create(&out).map_err(|e| format!("{out}: {e}"))?);
+        for k in &v {
+            writeln!(w, "{k:016x}").map_err(|e| e.to_string())?;
+        }
+        w.flush().map_err(|e| e.to_string())?;
+        Ok(format!(
+            "data keys: {out}: {} unique keys ({n_tsv} tsv positions, {n_proven} proven dataset rows)",
+            v.len()
+        ))
+    };
+    match r() {
+        Ok(s) => {
+            println!("{s}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("data keys: {e}");
             ExitCode::FAILURE
         }
     }

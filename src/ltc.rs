@@ -12,10 +12,11 @@
 //!   ti ltc --tgam DIR|a.tgam[,..] --out STEM [--ti EXE] [--ms 1000] [--threads 1] [--min-stones 40] [--limit-games N]
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{BufRead, Write};
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
+use titanium::search::MATE;
 use titanium::ttcodec::move_code;
 use titanium::{Board, Move};
 
@@ -61,6 +62,10 @@ fn key(b: &Board) -> u64 {
 pub fn run(args: &[String]) -> Result<(), String> {
     let f = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let n = |k: &str, d: u64| -> u64 { f(k).and_then(|v| v.parse().ok()).unwrap_or(d) };
+    // D1700: Stage 2 of the hybrid labeler reads an explicit target list (the .zxlabels.tsv DROPS) instead of games
+    if f("--targets").is_some() {
+        return run_targets(args);
+    }
     let spec = f("--tgam").ok_or(
         "usage: ti ltc --tgam DIR|a.tgam[,..] --out STEM [--ti EXE] [--ms 1000] [--threads 1] [--min-stones 40] [--limit-games N]",
     )?;
@@ -105,6 +110,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     )
     .map_err(|e| e.to_string())?;
 
+    let stop_dir = std::path::Path::new(&out).parent().filter(|p| !p.as_os_str().is_empty());
+    let stopped = std::sync::atomic::AtomicBool::new(false);
     let next = AtomicUsize::new(0);
     let done = AtomicUsize::new(0);
     let t0 = std::time::Instant::now();
@@ -112,6 +119,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| loop {
+                if crate::stopctl::requested(stop_dir).is_some() {
+                    stopped.store(true, Relaxed);
+                    return;
+                }
                 let i = next.fetch_add(1, Relaxed);
                 let Some((gi, ply, b)) = cand.get(i) else { return };
                 let mut cmd = Command::new(&ti);
@@ -163,6 +174,488 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if !e.is_empty() {
         return Err(format!("ltc: {} errors: {}", e.len(), e.join(" | ")));
     }
+    if stopped.load(Relaxed) {
+        eprintln!(
+            "ltc: STOPPED cleanly by STOP/STOP_ALL after {} positions (flushed; {}s)",
+            done.load(Relaxed),
+            t0.elapsed().as_secs_f64() as u64
+        );
+        return Ok(());
+    }
     eprintln!("ltc: done {} positions in {:.0}s", done.load(Relaxed), t0.elapsed().as_secs_f64());
+    Ok(())
+}
+
+
+// ---------------------------------------------------------------- D1700: targets mode (hybrid Stage 2)
+
+/// One parsed UAI `info depth` line.
+#[derive(Clone)]
+struct Info {
+    depth: u32,
+    cp: Option<i32>,
+    mate: Option<i32>,
+    nodes: u64,
+    pv: Vec<String>,
+}
+
+struct Uai {
+    child: std::process::Child,
+    inp: std::process::ChildStdin,
+    out: std::io::BufReader<std::process::ChildStdout>,
+}
+
+impl Uai {
+    fn spawn(ti: &str) -> Result<Uai, String> {
+        let mut child = Command::new(ti)
+            .args(["serve", "--bz"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .map_err(|e| format!("{ti} serve: {e}"))?;
+        let inp = child.stdin.take().ok_or("serve: no stdin")?;
+        let out = std::io::BufReader::new(child.stdout.take().ok_or("serve: no stdout")?);
+        let mut u = Uai { child, inp, out };
+        u.send("uai\nisready\n")?;
+        for _ in 0..8 {
+            let mut l = String::new();
+            let n = u.out.read_line(&mut l).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("serve: closed during handshake".into());
+            }
+            if l.trim() == "readyok" {
+                return Ok(u);
+            }
+        }
+        Err("serve: no readyok".into())
+    }
+    fn send(&mut self, s: &str) -> Result<(), String> {
+        self.inp.write_all(s.as_bytes()).and_then(|_| self.inp.flush()).map_err(|e| e.to_string())
+    }
+    fn search(&mut self, fen: &str, ms: u64) -> Result<(Vec<Info>, String, u128), String> {
+        let t0 = std::time::Instant::now();
+        self.send(&format!("position fen {fen}\ngo movetime {ms}\n"))?;
+        let mut infos: Vec<Info> = Vec::new();
+        let mut best = String::new();
+        loop {
+            let mut line = String::new();
+            let n = self.out.read_line(&mut line).map_err(|e| e.to_string())?;
+            if n == 0 {
+                return Err("serve: closed during search".into());
+            }
+            let l = line.trim_end();
+            if let Some(rest) = l.strip_prefix("bestmove ") {
+                best = rest.split_whitespace().next().unwrap_or("").to_string();
+                break;
+            }
+            if l.starts_with("info string bad position") {
+                return Err(format!("{l} (fen {fen})"));
+            }
+            if l.starts_with("info depth") {
+                infos.push(parse_info(l));
+            }
+        }
+        Ok((infos, best, t0.elapsed().as_millis()))
+    }
+    fn quit(mut self) {
+        let _ = self.send("quit\n");
+        let _ = self.child.wait();
+    }
+}
+
+fn parse_info(l: &str) -> Info {
+    let t: Vec<&str> = l.split_whitespace().collect();
+    let get = |k: &str| t.iter().position(|&x| x == k).and_then(|i| t.get(i + 1)).copied();
+    let depth = get("depth").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let (mut cp, mut mate) = (None, None);
+    match get("score") {
+        Some("cp") => cp = get("cp").and_then(|v| v.parse().ok()),
+        Some("mate") => mate = get("mate").and_then(|v| v.parse().ok()),
+        _ => {}
+    }
+    let nodes = get("nodes").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let pv = t
+        .iter()
+        .position(|&x| x == "pv")
+        .map(|i| t[i + 1..].iter().map(|s| s.to_string()).collect())
+        .unwrap_or_default();
+    Info { depth, cp, mate, nodes, pv }
+}
+
+fn run_targets(args: &[String]) -> Result<(), String> {
+    let f = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
+    let n = |k: &str, d: u64| -> u64 { f(k).and_then(|v| v.parse().ok()).unwrap_or(d) };
+    let targets = f("--targets").ok_or("--targets FILE.tsv required")?;
+    let out = f("--out").ok_or("ltc --targets needs --out STEM")?;
+    let pv_out = f("--pv-out");
+    let proof_out = f("--proof-out");
+    let tail = f("--tail").ok_or("ltc --targets needs --tail T.tdat (the held-out guard)")?;
+    let ti = f("--ti").unwrap_or_else(|| {
+        "C:/gitProjects/mainpromo-ataxx/target/x86_64-pc-windows-gnu/release/titanium-cli.exe".into()
+    });
+    let ms = n("--ms", 1000).max(20);
+    let threads = n("--threads", 1).max(1) as usize;
+    let limit = n("--limit", u64::MAX).min(usize::MAX as u64) as usize;
+    let excl: HashSet<u64> = match f("--exclude") {
+        Some(p) => {
+            let txt = std::fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?;
+            let mut s = HashSet::new();
+            for l in txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                if let Ok(k) = u64::from_str_radix(l, 16) {
+                    s.insert(k);
+                }
+            }
+            eprintln!("ltc: {} exclusion keys from {p}", s.len());
+            s
+        }
+        None => HashSet::new(),
+    };
+    let tailp = if tail.ends_with(".tdat") { tail.clone() } else { format!("{tail}.tdat") };
+    let tb = std::fs::read(&tailp).map_err(|e| format!("{tailp}: {e}"))?;
+    if tb.len() % 48 != 0 {
+        return Err(format!("{tailp}: size {} is not a multiple of 48", tb.len()));
+    }
+    let mut tailset: HashSet<u64> = HashSet::with_capacity(tb.len() / 48);
+    for c in tb.chunks_exact(48) {
+        let o0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+        let o1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+        tailset.insert(crate::gamedata::pos_key(o0, o1, 0));
+    }
+    let txt = std::fs::read_to_string(&targets).map_err(|e| format!("{targets}: {e}"))?;
+    let mut list: Vec<(u64, u64, u8, u32)> = Vec::new(); // occ0, occ1, turn, ply
+    let mut keys: HashSet<u64> = HashSet::new();
+    let (mut lines, mut dup, mut skipped_excl, mut skipped_done) = (0u64, 0u64, 0u64, 0u64);
+    // D1700 hard rule: idempotent resume — {out}.done.keys holds every target already processed by an earlier
+    // (possibly killed) run of this same --out; those targets are skipped before any search.
+    let done_path = format!("{out}.done.keys");
+    let done_set: HashSet<u64> = match std::fs::read_to_string(&done_path) {
+        Ok(t) => t.lines().filter_map(|l| u64::from_str_radix(l.trim(), 16).ok()).collect(),
+        Err(_) => HashSet::new(),
+    };
+    let resume = !done_set.is_empty();
+    for line in txt.lines().skip(1) {
+        if list.len() >= limit {
+            break;
+        }
+        let c: Vec<&str> = line.split('\t').collect();
+        if c.len() < 8 || c[6] != "drop" {
+            continue;
+        }
+        let (Ok(o0), Ok(o1), Ok(turn)) = (
+            u64::from_str_radix(c[0].trim(), 16),
+            u64::from_str_radix(c[1].trim(), 16),
+            c[5].parse::<u8>(),
+        ) else {
+            continue;
+        };
+        lines += 1;
+        let k = crate::gamedata::pos_key(o0, o1, 0);
+        if excl.contains(&k) {
+            skipped_excl += 1;
+            continue;
+        }
+        if done_set.contains(&k) {
+            skipped_done += 1;
+            continue;
+        }
+        if !keys.insert(k) {
+            dup += 1;
+            continue;
+        }
+        list.push((o0, o1, turn, c[3].parse().unwrap_or(0)));
+    }
+    let hits = list
+        .iter()
+        .filter(|&&(o0, o1, ..)| tailset.contains(&crate::gamedata::pos_key(o0, o1, 0)))
+        .count();
+    if hits > 0 {
+        return Err(format!(
+            "{hits} of {} target positions are in the held-out tail {tailp}; refusing (nothing written)",
+            list.len()
+        ));
+    }
+    eprintln!(
+        "ltc: {} drop targets ({} read, {} duplicate, {} excluded as already labelled, 0 in the tail) | {ms} ms | {threads} threads -> {out}.tsv",
+        list.len(),
+        lines,
+        dup,
+        skipped_excl
+    );
+    let stop_dir = std::path::Path::new(&out).parent().filter(|p| !p.as_os_str().is_empty());
+    let stopped = std::sync::atomic::AtomicBool::new(false);
+    let next = AtomicUsize::new(0);
+    let done = AtomicUsize::new(0);
+    let n_mate = AtomicUsize::new(0);
+    let n_unconf = AtomicUsize::new(0);
+    let n_cp = AtomicUsize::new(0);
+    let n_ltc = AtomicUsize::new(0);
+    let n_stc = AtomicUsize::new(0);
+    let errs: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    let last_flush = Mutex::new(std::time::Instant::now());
+    // D1700: incremental outputs — a crash or kill loses at most ~500 targets, never a multi-hour run
+    const ROOT_HEADER: &[u8] = b"game\tply\tocc0\tocc1\tturn\tstones\tscore\tdepth\tnodes\tms\tmove\tcode\n";
+    const PV_HEADER: &[u8] = b"root\troot_ply\tply\tocc0\tocc1\tturn\tstones\tscore\trem_depth\ttag\troot_depth\tmove\n";
+    let root_path = format!("{out}.tsv");
+    let open = |p: &str| -> Result<std::fs::File, String> {
+        let r = if resume {
+            std::fs::OpenOptions::new().append(true).create(true).open(p)
+        } else {
+            std::fs::File::create(p)
+        };
+        r.map_err(|e| format!("{p}: {e}"))
+    };
+    let root_out = Mutex::new(std::io::BufWriter::new(open(&root_path)?));
+    if !resume {
+        root_out.lock().unwrap().write_all(ROOT_HEADER).map_err(|e| e.to_string())?;
+    }
+    let pv_writer: Option<Mutex<std::io::BufWriter<std::fs::File>>> = match &pv_out {
+        Some(po) => {
+            let p = format!("{po}.tsv");
+            let mut w = std::io::BufWriter::new(open(&p)?);
+            if !resume {
+                w.write_all(PV_HEADER).map_err(|e| e.to_string())?;
+            }
+            Some(Mutex::new(w))
+        }
+        None => None,
+    };
+    let proof_path = proof_out
+        .as_ref()
+        .map(|po| if po.ends_with(".tdat") { po.clone() } else { format!("{po}.tiproof.tdat") });
+    let proof_writer: Option<Mutex<std::io::BufWriter<std::fs::File>>> = match &proof_path {
+        Some(p) => Some(Mutex::new(std::io::BufWriter::new(open(p)?))),
+        None => None,
+    };
+    let done_out = Mutex::new(std::io::BufWriter::new(
+        std::fs::OpenOptions::new()
+            .append(true)
+            .create(true)
+            .open(&done_path)
+            .map_err(|e| format!("{done_path}: {e}"))?,
+    ));
+    // LAWS A16: no staging Vec — every finished row is written to its BufWriter immediately; flush <=30 s
+    // LAWS A15/A16: results first, done.keys LAST. `sync` = also force page-cache -> SSD (power-loss safe).
+    let flush = |sync: bool| -> Result<(), String> {
+        {
+            let mut w = root_out.lock().unwrap();
+            w.flush().map_err(|e| e.to_string())?;
+            if sync {
+                w.get_ref().sync_data().map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(w) = &pv_writer {
+            let mut w = w.lock().unwrap();
+            w.flush().map_err(|e| e.to_string())?;
+            if sync {
+                w.get_ref().sync_data().map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(w) = &proof_writer {
+            let mut w = w.lock().unwrap();
+            w.flush().map_err(|e| e.to_string())?;
+            if sync {
+                w.get_ref().sync_data().map_err(|e| e.to_string())?;
+            }
+        }
+        // done.keys only after the data it certifies is durable: a crash here re-runs a target, never skips one
+        {
+            let mut w = done_out.lock().unwrap();
+            w.flush().map_err(|e| e.to_string())?;
+            if sync {
+                w.get_ref().sync_data().map_err(|e| e.to_string())?;
+            }
+        }
+        Ok(())
+    };
+    let maybe_flush = |d: usize| {
+        let due = {
+            let mut lf = last_flush.lock().unwrap();
+            if lf.elapsed().as_secs() >= 30 {
+                *lf = std::time::Instant::now();
+                true
+            } else {
+                false
+            }
+        };
+        if due || d % 500 == 0 {
+            if let Err(e) = flush(true) {
+                errs.lock().unwrap().push(format!("flush: {e}"));
+            }
+        }
+    };
+    let t0 = std::time::Instant::now();
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                let mut u = match Uai::spawn(&ti) {
+                    Ok(u) => u,
+                    Err(e) => {
+                        errs.lock().unwrap().push(e);
+                        return;
+                    }
+                };
+                loop {
+                    if crate::stopctl::requested(stop_dir).is_some() {
+                        stopped.store(true, Relaxed);
+                        break;
+                    }
+                    let i = next.fetch_add(1, Relaxed);
+                    let Some(&(o0, o1, turn, ply)) = list.get(i) else { break };
+                    let tk = crate::gamedata::pos_key(o0, o1, 0);
+                    let me = if turn == 0 { o0 } else { o1 };
+                    let opp = if turn == 0 { o1 } else { o0 };
+                    let b = Board::from_occ(me, opp, 0, turn);
+                    let fen = b.to_ataxx_fen();
+                    let (infos, best, ms_taken) = match u.search(&fen, ms) {
+                        Ok(x) => x,
+                        Err(e) => {
+                            errs.lock().unwrap().push(format!("target {i}: {e}"));
+                            done.fetch_add(1, Relaxed);
+                            continue;
+                        }
+                    };
+                    let mut by: std::collections::BTreeMap<u32, Info> = Default::default();
+                    for inf in infos {
+                        by.insert(inf.depth, inf);
+                    }
+                    let mut it = by.values().rev();
+                    let last = it.next().cloned();
+                    let prev = it.next().cloned();
+                    let Some(last) = last else {
+                        errs.lock().unwrap().push(format!("target {i}: no info line"));
+                        done.fetch_add(1, Relaxed);
+                        continue;
+                    };
+                    if let Some(m) = last.mate {
+                        let confirmed = prev
+                            .as_ref()
+                            .and_then(|p| p.mate)
+                            .map(|pm| pm.signum() == m.signum())
+                            .unwrap_or(false);
+                        if confirmed {
+                            let plies = 2 * m.abs() - 1;
+                            let raw = m.signum() * (MATE - plies);
+                            let mut rec = [0u8; 48];
+                            rec[0..8].copy_from_slice(&me.to_le_bytes());
+                            rec[8..16].copy_from_slice(&opp.to_le_bytes());
+                            rec[16..20].copy_from_slice(&(if m > 0 { 1.0f32 } else { 0.0f32 }).to_le_bytes());
+                            rec[20..24].copy_from_slice(&(raw as f32).to_le_bytes());
+                            rec[24..28].copy_from_slice(&1.0f32.to_le_bytes());
+                            rec[40] = turn;
+                            rec[42] = 6;
+                            rec[43] = 6;
+                            if let Some(w) = &proof_writer {
+                                if let Err(e) = w.lock().unwrap().write_all(&rec) {
+                                    errs.lock().unwrap().push(format!("proof write: {e}"));
+                                }
+                            }
+                            n_mate.fetch_add(1, Relaxed);
+                        } else {
+                            n_unconf.fetch_add(1, Relaxed);
+                        }
+                        if let Err(e) = done_out.lock().unwrap().write_all(format!("{tk:016x}\n").as_bytes()) {
+                            errs.lock().unwrap().push(format!("done write: {e}"));
+                        }
+                        let d = done.fetch_add(1, Relaxed) + 1;
+                        maybe_flush(d);
+                        continue;
+                    }
+                    let Some(cp) = last.cp else {
+                        let d = done.fetch_add(1, Relaxed) + 1;
+                        maybe_flush(d);
+                        continue;
+                    };
+                    n_cp.fetch_add(1, Relaxed);
+                    let mv = last.pv.first().cloned().unwrap_or_else(|| best.clone());
+                    let code = b.parse_uai_move(&mv).map(move_code).unwrap_or(0);
+                    let stones = (b.occ[0] | b.occ[1]).count_ones();
+                    {
+                        let line = format!(
+                            "{i}\t{ply}\t{o0:016x}\t{o1:016x}\t{turn}\t{stones}\t{cp}\t{}\t{}\t{ms_taken}\t{mv}\t{code}\n",
+                            last.depth, last.nodes
+                        );
+                        if let Err(e) = root_out.lock().unwrap().write_all(line.as_bytes()) {
+                            errs.lock().unwrap().push(format!("root write: {e}"));
+                        }
+                    }
+                    let depth = last.depth;
+                    let mut cb = b;
+                    for (kk, tok) in last.pv.iter().enumerate() {
+                        let k = (kk + 1) as u32;
+                        let Some(m) = cb.parse_uai_move(tok) else { break };
+                        cb = cb.make_uai(m);
+                        if k > depth {
+                            break;
+                        }
+                        let rem = depth - k;
+                        let tag = if k <= 4 && rem >= 8 {
+                            "LTC"
+                        } else if (5..=7).contains(&rem) {
+                            "STC"
+                        } else {
+                            continue;
+                        };
+                        let val = if k % 2 == 1 { -cp } else { cp };
+                        if let Some(w) = &pv_writer {
+                            let line = format!(
+                                "{i}\t{ply}\t{k}\t{:016x}\t{:016x}\t{}\t{}\t{val}\t{rem}\t{tag}\t{depth}\t{tok}\n",
+                                cb.me(),
+                                cb.opp(),
+                                cb.turn,
+                                (cb.occ[0] | cb.occ[1]).count_ones()
+                            );
+                            if let Err(e) = w.lock().unwrap().write_all(line.as_bytes()) {
+                                errs.lock().unwrap().push(format!("pv write: {e}"));
+                            }
+                        }
+                        if tag == "LTC" {
+                            n_ltc.fetch_add(1, Relaxed);
+                        } else {
+                            n_stc.fetch_add(1, Relaxed);
+                        }
+                    }
+                    if let Err(e) = done_out.lock().unwrap().write_all(format!("{tk:016x}\n").as_bytes()) {
+                        errs.lock().unwrap().push(format!("done write: {e}"));
+                    }
+                    let d = done.fetch_add(1, Relaxed) + 1;
+                    if d % 100 == 0 {
+                        eprintln!("ltc: {d}/{} targets, {:.0}s", list.len(), t0.elapsed().as_secs_f64());
+                    }
+                    maybe_flush(d);
+                }
+                u.quit();
+            });
+        }
+    });
+    flush(true).map_err(|e| format!("flush: {e}"))?;
+    let errs = errs.into_inner().unwrap();
+    if let Some(p) = &proof_path {
+        eprintln!("ltc: {} confirmed mates -> {p}", n_mate.load(Relaxed));
+    }
+    if stopped.load(Relaxed) {
+        eprintln!(
+            "ltc: STOPPED cleanly by STOP/STOP_ALL after {} targets (flushed + synced; resume with same --out)",
+            done.load(Relaxed)
+        );
+    }
+    eprintln!(
+        "ltc: done {} targets in {:.0}s | cp roots {} | confirmed mates {} | unconfirmed mates {} | PV LTC {} STC {} | errors {}",
+        list.len(),
+        t0.elapsed().as_secs_f64(),
+        n_cp.load(Relaxed),
+        n_mate.load(Relaxed),
+        n_unconf.load(Relaxed),
+        n_ltc.load(Relaxed),
+        n_stc.load(Relaxed),
+        errs.len()
+    );
+    if !errs.is_empty() {
+        return Err(format!(
+            "ltc: {} errors: {}",
+            errs.len(),
+            errs.iter().take(5).cloned().collect::<Vec<_>>().join(" | ")
+        ));
+    }
     Ok(())
 }

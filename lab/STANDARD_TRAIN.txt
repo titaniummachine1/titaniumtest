@@ -1,4 +1,4 @@
-﻿# Lab training standard (user order D1130, 2026-11-17): DATA, not code. Every lab trainer (hce-train, zataxx-train,
+# Lab training standard (user order D1130, 2026-11-17): DATA, not code. Every lab trainer (hce-train, zataxx-train,
 # residual-check) reads this file and refuses anything else unless the caller passes --experiment NAME (outputs then
 # must go under a folder named "experiments" and every log / model is stamped EXPERIMENT).
 # Change a line only by the user's order, with a DECISIONS row.
@@ -10,11 +10,14 @@
 #   tail == val_v13tail 008613886aed23ad).
 # 2026-11-22 23:57 D1616 (user order 'update what is necessary so training never uses a stale data set'): train_v15 -> train_v17b (= train_v16 + 332,265 new D4 proof classes before the held-out tail + 50,044 rows upgraded to proofs, D1615; tail byte-identical sha 008613886aed23ad; hub check ti data proof-check ALL PASS).
 #
+# 2026-11-23 11:12 D1624 (user order): train_v17b -> train_v18 (all 12 completed D1604 proof batches 0001..0012: +1,043,179 new D4 proof classes before the held-out tail + 122,579 base rows upgraded to proofs; tail byte-identical sha 008613886aed23ad; hub check ti data proof-check ALL PASS).
+# 2026-11-24 22:15 D1670 (user order): train_v18 -> train_v19 (batches 0001..0017: +443,919 new D4 proof classes before the held-out tail + 120,032 base head rows changed by proof-upgrade [563,951 diff rows total, fnv EFFF46BB62FA8E9A]; tail byte-identical sha 008613886aed23ad; ti data proof-check ALL CHECKS PASS).
+#
 # data: the WHOLE dataset. rows: its exact row count (48-byte records); a different count = the file changed -> refuse.
 # holdout_rows: the last N rows (whole self-play games of main, the same rows as every screen since D1053) are the only
 # rows not trained on; they are the validation set. target: the champion recipe (hub targets.rs, D330/D427).
-data = C:/gitProjects/titanium-ataxx/data/nnue/packed/train_v17b.tdat
-rows = 63400975
+data = C:/gitProjects/titanium-ataxx/data/nnue/packed/train_v20.tdat
+rows = 67208638
 holdout_rows = 1528091
 target = champion
 

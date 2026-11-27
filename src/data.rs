@@ -376,6 +376,7 @@ pub fn run_data(args: &[String]) -> ExitCode {
         Some("patch") => crate::gamedata::run_patch(args),
         Some("proof-upgrade") => crate::gamedata::run_proof_upgrade(args),
         Some("ltc-merge") => crate::gamedata::run_ltc_merge(args),
+        Some("keys") => crate::gamedata::run_keys(args),
         Some("proof-check") => crate::gamedata::run_proof_check(args),
         Some("chain-audit") => crate::gamedata::run_chain_audit(args),
         Some("pack-games") => crate::gamedata::run_pack_games(args),

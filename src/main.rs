@@ -42,6 +42,8 @@ mod policy2;
 mod ordfit;
 mod proofline; // D1590-D1596: Botzone-exact proof lines (Zataxx with the whole game history, lines played out)
 mod ltc; // D1618: Titanium 1-second LTC labels for positions without a proof (separate file, cp is never touched)
+mod keyjoin; // D1694: read-only key join of label slices against a packed dataset (no writes)
+mod huntguard; // D1700: auto-switch guard for the hybrid labeler (writes STOP_ALL on a falling prove rate)
 mod smallnet;
 mod snarch;
 mod bzupload;
@@ -86,6 +88,20 @@ fn main() -> ExitCode {
         "policy2" => policy2::run(&args[1..]),
         "ordfit" => ordfit::run(&args[1..]),
         "proof-lines" => proofline::run(&args[1..]),
+        "hunt-guard" => match huntguard::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("hunt-guard: {e}");
+                ExitCode::FAILURE
+            }
+        },
+        "keyjoin" => match keyjoin::run(&args[1..]) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
         "ltc" => match ltc::run(&args[1..]) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
