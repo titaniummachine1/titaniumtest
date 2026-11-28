@@ -613,11 +613,13 @@ fn gate(args: &[String]) -> Result<ExitCode, String> {
     };
 
     // ---- run the paired SPRT through the existing `ti sprt` path
+    let rules_name = arg(args, "--rules").unwrap_or_else(|| "botzone".into());
+    let rules_tag = if rules_name == "botzone" { String::new() } else { format!("-{rules_name}") };
     let args_tag = arg(args, "--test-args").map(|a| format!("-a{}", hash::short_hex(a.as_bytes()))).unwrap_or_default()
         + &arg(args, "--base-args").map(|a| format!("-B{}", hash::short_hex(a.as_bytes()))).unwrap_or_default();
     // D502: an extension on fresh book lines (--book0 N) is a different run, not a repeat
     let b0_tag = arg(args, "--book0").filter(|v| v != "0").map(|v| format!("-b{v}")).unwrap_or_default();
-    let run_id = format!("{}-{}{args_tag}-vs-{}-{}{b0_tag}", &iso_utc(now_secs())[..10], test.commit, base.commit, limit.replace(':', ""));
+    let run_id = format!("{}-{}{args_tag}-vs-{}-{}{b0_tag}{rules_tag}", &iso_utc(now_secs())[..10], test.commit, base.commit, limit.replace(':', ""));
     let out_dir = root.join("logs").join("gates").join(&run_id);
     fs::create_dir_all(&out_dir).map_err(|e| e.to_string())?;
     let log = out_dir.join("sprt.log");
@@ -713,8 +715,8 @@ fn gate(args: &[String]) -> Result<ExitCode, String> {
         }
     };
     let rec = format!(
-        "{{\"id\":{id},\"date\":{date},\"mode\":\"{mode}\",\"kind\":{kind},\"test_ref\":{tr},\"test_commit\":\"{tc}\",\"test_net\":\"{tn}\",\"test_exe\":\"{te}\",\"base_ref\":{br},\"base_commit\":\"{bc}\",\"base_net\":\"{bn}\",\"base_exe\":\"{be}\",\"book\":\"{bk}\",\"limit\":\"{limit}\",\"bench_nps_test\":{bt},\"bench_nps_base\":{bb},\"game_nps_test\":{gt},\"game_nps_base\":{gb},\"games\":{g},\"w\":{w},\"l\":{l},\"d\":{d},\"penta\":[{p0},{p1},{p2},{p3},{p4}],\"elo\":{elo:.1},\"ci95\":{ci:.1},\"llr\":{llr:.2},\"elo1\":{elo1f},\"identical_pairs\":{ip},\"pairs\":{np},\"seat_split\":{ss:.2},\"verdict\":\"{verdict}\",\"hub\":\"{hub}\",\"log\":{logp}}}",
-        id = crate::json_str(&run_id), date = crate::json_str(&iso_utc(now_secs())), kind = crate::json_str(&kind),
+        "{{\"id\":{id},\"date\":{date},\"mode\":\"{mode}\",\"kind\":{kind},\"rules\":{rules},\"test_ref\":{tr},\"test_commit\":\"{tc}\",\"test_net\":\"{tn}\",\"test_exe\":\"{te}\",\"base_ref\":{br},\"base_commit\":\"{bc}\",\"base_net\":\"{bn}\",\"base_exe\":\"{be}\",\"book\":\"{bk}\",\"limit\":\"{limit}\",\"bench_nps_test\":{bt},\"bench_nps_base\":{bb},\"game_nps_test\":{gt},\"game_nps_base\":{gb},\"games\":{g},\"w\":{w},\"l\":{l},\"d\":{d},\"penta\":[{p0},{p1},{p2},{p3},{p4}],\"elo\":{elo:.1},\"ci95\":{ci:.1},\"llr\":{llr:.2},\"elo1\":{elo1f},\"identical_pairs\":{ip},\"pairs\":{np},\"seat_split\":{ss:.2},\"verdict\":\"{verdict}\",\"hub\":\"{hub}\",\"log\":{logp}}}",
+        id = crate::json_str(&run_id), date = crate::json_str(&iso_utc(now_secs())), kind = crate::json_str(&kind), rules = crate::json_str(&rules_name),
         tr = crate::json_str(&test.label), tc = test.commit, tn = test.net, te = test.exe_sha,
         br = crate::json_str(&base.label), bc = base.commit, bn = base.net, be = base.exe_sha,
         bk = hash::file_label(&fwd(&book)), bt = bench_t, bb = bench_b, gt = game_nps(&games, "candidate"), gb = game_nps(&games, "baseline"), g = st.games, w = tally.wins, l = tally.losses, d = tally.draws,

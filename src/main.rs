@@ -213,7 +213,7 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
         (Err(e), Some(_)) => eprintln!("relabel: EXPERIMENT engine differs from main (allowed in an experiment): {e}"),
     }
     let threads = resolve_threads(args);
-    let bz_rules = has_flag(args, "--bz");
+    let bz_rules = !has_flag(args, "--classic");
     let tt_bits = match &exp {
         Some(_) => flag_u64(args, "--tt-bits").map_or(genguard::standard().tt_bits, |v| v as usize),
         None => genguard::standard().tt_bits,
@@ -1267,6 +1267,13 @@ fn normalize_engine_spec(spec: &str) -> String {
 }
 
 fn run_sprt_cli(args: &[String]) -> ExitCode {
+    let rules: u8 = match parse_rules(flag_str(args, "--rules").as_deref()) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("sprt: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let cand_spec = normalize_engine_spec(&flag_str(args, "--candidate").unwrap_or_else(|| "self".to_string()));
     let raw_base_spec = normalize_engine_spec(&flag_str(args, "--baseline").unwrap_or_else(|| "main".to_string()));
     let non_main_ab = has_flag(args, "--non-main-ab");
@@ -1296,9 +1303,9 @@ fn run_sprt_cli(args: &[String]) -> ExitCode {
         if let Some(ms) = main_side.as_ref() {
             let base_lbl = engine_label(&raw_base_spec);
             let expected_lbl = format!("exe {}", ms.exe_sha);
-            // D594/D691: the verified main exe may carry resource-only flags (e.g. `--tt-bits 22`)
-            // and `--bz` strictly under `--rules botzone`; anything else stays refused.
-            let is_bz_rules = flag_str(args, "--rules").as_deref() == Some("botzone");
+            // D594/D691/D1727: the verified main exe may carry resource-only flags (e.g. `--tt-bits 22`),
+            // `--bz` under Botzone rules (default), and `--classic` only under non-Botzone rules; anything else stays refused.
+            let is_bz_rules = rules == 2;
             let extra_ok = main_extra_args_ok(&raw_base_spec, &ms.spec(), is_bz_rules);
             let is_exact_main = base_lbl == expected_lbl && (raw_base_spec.trim() == ms.spec().trim() || extra_ok);
             if !is_exact_main {
@@ -1354,15 +1361,6 @@ fn run_sprt_cli(args: &[String]) -> ExitCode {
         }
     };
     let book0 = flag_u64(args, "--book0").unwrap_or(0) as usize;
-    let rules: u8 = match flag_str(args, "--rules").as_deref() {
-        None | Some("classic") => 0,
-        Some("libataxx") => 1,
-        Some("botzone") => 2,
-        Some(r) => {
-            eprintln!("sprt: --rules classic|libataxx|botzone, got {r}");
-            return ExitCode::FAILURE;
-        }
-    };
     // provenance (D242): a candidate net under test must carry a `.prov` from `ti train export`; a net the baseline also
     // runs (speed / search gates) is not under test and needs none
     let base_nets: Vec<String> = prov::nets_of(&base_spec).iter().map(|n| hash::file_label(n)).collect();
@@ -2168,9 +2166,9 @@ fn execute_sprt_pair_payload(
             let mut cand = PlayerSlot::create(cand_spec).expect("worker: cand init");
             let mut base = PlayerSlot::create(base_spec).expect("worker: base init");
             let mut scratch = Vec::new();
-            let (g1, _, _, _) = play_single_game(&board, true, &mut cand, &mut base, time_ms, time_ms, nodes, false, false, 0, &mut scratch)
+            let (g1, _, _, _) = play_single_game(&board, true, &mut cand, &mut base, time_ms, time_ms, nodes, false, false, 2, &mut scratch)
                 .expect("worker: sprt game 1");
-            let (g2, _, _, _) = play_single_game(&board, false, &mut cand, &mut base, time_ms, time_ms, nodes, false, false, 0, &mut scratch)
+            let (g2, _, _, _) = play_single_game(&board, false, &mut cand, &mut base, time_ms, time_ms, nodes, false, false, 2, &mut scratch)
                 .expect("worker: sprt game 2");
             let submit = format!("PAIR {pid} {g1} {g2}\n");
             match http_post(host_port, "/api/submit_sprt", submit.as_bytes()) {
@@ -2358,6 +2356,26 @@ mod thought_tests {
         assert!(main_extra_args_ok(&format!("{base} --bz --tt-bits 22"), base, true));
         assert!(main_extra_args_ok(&format!("{base} --tt-bits 22 --bz"), base, true));
         assert!(!main_extra_args_ok(&format!("{base} --bz --no-fut-sn"), base, true));
+        assert!(main_extra_args_ok(&format!("{base} --classic --tt-bits 22"), base, false));
+        assert!(!main_extra_args_ok(&format!("{base} --classic --tt-bits 22"), base, true));
+    }
+
+    #[test]
+    fn parse_rules_defaults_to_botzone() {
+        assert_eq!(parse_rules(None), Ok(2));
+        assert_eq!(parse_rules(Some("botzone")), Ok(2));
+        assert_eq!(parse_rules(Some("classic")), Ok(0));
+        assert_eq!(parse_rules(Some("libataxx")), Ok(1));
+        assert!(parse_rules(Some("bogus")).is_err());
+    }
+}
+
+fn parse_rules(raw: Option<&str>) -> Result<u8, String> {
+    match raw {
+        None | Some("botzone") => Ok(2),
+        Some("classic") => Ok(0),
+        Some("libataxx") => Ok(1),
+        Some(r) => Err(format!("--rules botzone|classic|libataxx, got {r}")),
     }
 }
 
@@ -2371,6 +2389,8 @@ fn main_extra_args_ok(raw_base_spec: &str, canonical_main_spec: &str, is_bz_rule
         if t[i] == "--tt-bits" && i + 1 < t.len() && t[i + 1].parse::<u32>().is_ok() {
             i += 2;
         } else if is_bz_rules && t[i] == "--bz" {
+            i += 1;
+        } else if !is_bz_rules && t[i] == "--classic" {
             i += 1;
         } else {
             return false;
