@@ -369,7 +369,7 @@ pub fn insight(games: &[Game]) -> Option<String> {
             .push((g.cand_points, tilt, sw[0].0 / sw[0].1 as f64, sw[1].0 / sw[1].1 as f64));
     }
     let full: Vec<&Vec<(f64, f64, f64, f64)>> = pairs.values().filter(|v| v.len() == 2).collect();
-    if full.len() < 50 {
+    if full.is_empty() {
         return None;
     }
     let np = full.len() as f64;
@@ -584,7 +584,7 @@ fn insight_wdl_and_variance(games: &[Game]) -> (f64, f64, String) {
     }
 
     let full: Vec<&Vec<(f64, f64, f64, f64)>> = pairs.values().filter(|v| v.len() == 2).collect();
-    if full.len() < 50 {
+    if full.is_empty() {
         return (kc, kb, String::new());
     }
     let y_pair: Vec<f64> = full.iter().map(|v| 0.5 * (v[0].0 + v[1].0)).collect();
@@ -620,9 +620,17 @@ fn insight_wdl_and_variance(games: &[Game]) -> (f64, f64, String) {
         .collect();
     let np = full.len() as f64;
     let mu_raw = y_pair.iter().sum::<f64>() / np;
-    let se_raw = (y_pair.iter().map(|&y| (y - mu_raw).powi(2)).sum::<f64>() / (np * (np - 1.0))).sqrt().max(1e-6);
+    let se_raw = if full.len() >= 2 {
+        (y_pair.iter().map(|&y| (y - mu_raw).powi(2)).sum::<f64>() / (np * (np - 1.0))).sqrt().max(1e-6)
+    } else {
+        0.0
+    };
     let mu_soft = soft.iter().sum::<f64>() / np;
-    let se_soft = (soft.iter().map(|&y| (y - mu_soft).powi(2)).sum::<f64>() / (np * (np - 1.0))).sqrt().max(1e-6);
+    let se_soft = if full.len() >= 2 {
+        (soft.iter().map(|&y| (y - mu_soft).powi(2)).sum::<f64>() / (np * (np - 1.0))).sqrt().max(1e-6)
+    } else {
+        0.0
+    };
     let elo_of = |s: f64| -400.0 * (1.0 / s.clamp(1e-6, 1.0 - 1e-6) - 1.0).log10();
     let ci_of = |mu: f64, se: f64| 0.5 * (elo_of(mu + 1.95996 * se) - elo_of(mu - 1.95996 * se));
 
@@ -947,7 +955,7 @@ fn insight_phases(games: &[Game]) -> String {
         pairs.entry((g.pair, g.book)).or_default().push(a);
     }
     let full: Vec<&Vec<G>> = pairs.values().filter(|v| v.len() == 2).collect();
-    if full.len() < 50 {
+    if full.is_empty() {
         return String::new();
     }
     let mut out = String::from("\n  by game phase (ply buckets; per-move diff = baseline minus candidate value lost, + = candidate better):\n");
@@ -1106,7 +1114,7 @@ pub fn bucket_wpl_diffs(games: &[Game], kc: f64, kb: f64) -> Vec<(Vec<f64>, Vec<
     res
 }
 
-fn insight_nnue_buckets(games: &[Game]) -> String {
+pub fn insight_nnue_buckets(games: &[Game]) -> String {
     const NB: usize = 16;
     let per = bucket_value_lost_diffs(games);
     let (kc, _) = fit_wdl_scale(games, "candidate");
@@ -1124,7 +1132,7 @@ fn insight_nnue_buckets(games: &[Game]) -> String {
             npairs.insert(k);
         }
     }
-    if npairs.len() < 50 {
+    if npairs.is_empty() {
         return String::new();
     }
     let elo_scale = 1600.0 / std::f64::consts::LN_10;
@@ -1134,7 +1142,7 @@ fn insight_nnue_buckets(games: &[Game]) -> String {
     for b in (0..NB).rev() {
         let (diff, moves) = (&per[b].0, per[b].1);
         let (w_pct, w_game, _) = (&wpl_per[b].0, &wpl_per[b].1, wpl_per[b].2);
-        if diff.len() < 10 {
+        if diff.is_empty() {
             continue;
         }
         let (md, zd) = mean_z(diff);
@@ -1169,11 +1177,14 @@ pub fn run_insight(args: &[String]) -> ExitCode {
     match insight(&games) {
         Some(r) => {
             println!("{r}");
-            if args.iter().any(|a| a == "--by-bucket") {
-                println!("{}", insight_nnue_buckets(&games));
+            if !args.iter().any(|a| a == "--no-buckets" || a == "--no-by-bucket") {
+                let b = insight_nnue_buckets(&games);
+                if !b.is_empty() {
+                    println!("{b}");
+                }
             }
         }
-        None => println!("insight: fewer than 50 complete pairs with scored moves ({} games read)", games.len()),
+        None => println!("insight: no complete pairs with scored moves ({} games read)", games.len()),
     }
     ExitCode::SUCCESS
 }
@@ -1833,5 +1844,24 @@ mod tests {
         assert!(rep.contains("PV dictation & adversarial surprise"));
         assert!(rep.contains("per-depth search telemetry & EBF"));
         assert!(rep.contains("d=3  geoN cand"));
+
+        // Verify small-sample support (< 50 pairs) for both insight() and insight_nnue_buckets().
+        let small = &games[..4];
+        let s_rep = insight(small).expect("2-pair insight report");
+        assert!(s_rep.contains("by game phase"), "{s_rep}");
+        assert!(!s_rep.contains("NaN"), "{s_rep}");
+
+        let legal_moves_x = [mv(0, "x", "candidate", "b6", "30", "null"), mv(1, "o", "baseline", "f6", "-20", "null"), mv(2, "x", "candidate", "c5", "10", "null"), mv(3, "o", "baseline", "e5", "-5", "null")].join(",");
+        let legal_moves_o = [mv(0, "x", "baseline", "b6", "30", "null"), mv(1, "o", "candidate", "f6", "-20", "null"), mv(2, "x", "baseline", "c5", "10", "null"), mv(3, "o", "candidate", "e5", "-5", "null")].join(",");
+        let legal_small = [
+            parse_game(&format!("{{\"pair\":0,\"book\":0,\"start\":\"x5o/7/7/7/7/7/o5x x 0 1\",\"candidate_seat\":\"x\",\"candidate_points\":1,\"final_x\":30,\"final_o\":19,\"moves\":[{legal_moves_x}]}}")).unwrap(),
+            parse_game(&format!("{{\"pair\":0,\"book\":0,\"start\":\"x5o/7/7/7/7/7/o5x x 0 1\",\"candidate_seat\":\"o\",\"candidate_points\":0,\"final_x\":30,\"final_o\":19,\"moves\":[{legal_moves_o}]}}")).unwrap(),
+            parse_game(&format!("{{\"pair\":1,\"book\":1,\"start\":\"x5o/7/7/7/7/7/o5x x 0 1\",\"candidate_seat\":\"x\",\"candidate_points\":1,\"final_x\":30,\"final_o\":19,\"moves\":[{legal_moves_x}]}}")).unwrap(),
+            parse_game(&format!("{{\"pair\":1,\"book\":1,\"start\":\"x5o/7/7/7/7/7/o5x x 0 1\",\"candidate_seat\":\"o\",\"candidate_points\":0,\"final_x\":30,\"final_o\":19,\"moves\":[{legal_moves_o}]}}")).unwrap(),
+        ];
+        let b_rep = insight_nnue_buckets(&legal_small);
+        assert!(b_rep.contains("by NNUE bucket"), "{b_rep}");
+        assert!(b_rep.contains("2 pairs"), "{b_rep}");
+        assert!(!b_rep.contains("NaN"), "{b_rep}");
     }
 }

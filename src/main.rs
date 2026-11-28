@@ -1642,6 +1642,12 @@ fn run_sprt_cli(args: &[String]) -> ExitCode {
             let gs: Vec<games::Game> = text.lines().filter(|l| !l.trim().is_empty()).filter_map(|l| games::parse_game(l).ok()).collect();
             if let Some(r) = games::insight(&gs) {
                 println!("{r}");
+                if !args.iter().any(|a| a == "--no-buckets" || a == "--no-by-bucket") {
+                    let b = games::insight_nnue_buckets(&gs);
+                    if !b.is_empty() {
+                        println!("{b}");
+                    }
+                }
             }
         }
     }
