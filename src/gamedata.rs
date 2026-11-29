@@ -4351,20 +4351,24 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
                     if li == 0 && line.contains("occ0") || li == 0 && line.contains("o0_hex") {
                         continue;
                     }
-                    // support ltc_roots (cols 2,3,4), ltc_pv (cols 3,4,5), relabel_cache (cols 0,1,2)
-                    let parsed = if c.len() >= 12 {
+                    // support ltc_pv (12 cols, o0=c[3], o1=c[4], turn=c[5]), ltc_roots (12-13 cols, o0=c[2], o1=c[3], turn=c[4]), relabel_cache (o0=c[0], o1=c[1], turn=c[2])
+                    let is_hex16 = |s: &str| {
+                        let t = s.trim();
+                        t.len() == 16 && t.bytes().all(|b| b.is_ascii_hexdigit())
+                    };
+                    let parsed = if c.len() >= 12 && is_hex16(c[3]) && is_hex16(c[4]) && !is_hex16(c[2]) {
                         (
                             u64::from_str_radix(c[3].trim(), 16).ok(),
                             u64::from_str_radix(c[4].trim(), 16).ok(),
                             c[5].trim().parse::<u8>().ok(),
                         )
-                    } else if c.len() >= 6 && u64::from_str_radix(c[2].trim(), 16).is_ok() {
+                    } else if c.len() >= 6 && is_hex16(c[2]) && is_hex16(c[3]) {
                         (
                             u64::from_str_radix(c[2].trim(), 16).ok(),
                             u64::from_str_radix(c[3].trim(), 16).ok(),
                             c[4].trim().parse::<u8>().ok(),
                         )
-                    } else if c.len() >= 3 {
+                    } else if c.len() >= 3 && is_hex16(c[0]) && is_hex16(c[1]) {
                         (
                             u64::from_str_radix(c[0].trim(), 16).ok(),
                             u64::from_str_radix(c[1].trim(), 16).ok(),
