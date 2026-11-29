@@ -390,6 +390,7 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     let n_unconf = AtomicUsize::new(0);
     let n_cp = AtomicUsize::new(0);
     let n_ltc = AtomicUsize::new(0);
+    let n_ltc2 = AtomicUsize::new(0);
     let n_stc = AtomicUsize::new(0);
     let errs: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let last_flush = Mutex::new(std::time::Instant::now());
@@ -591,6 +592,8 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                         let rem = depth - k;
                         let tag = if k <= 4 && rem >= 8 {
                             "LTC"
+                        } else if rem >= 8 {
+                            "LTC2"
                         } else if (5..=7).contains(&rem) {
                             "STC"
                         } else {
@@ -611,6 +614,8 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                         }
                         if tag == "LTC" {
                             n_ltc.fetch_add(1, Relaxed);
+                        } else if tag == "LTC2" {
+                            n_ltc2.fetch_add(1, Relaxed);
                         } else {
                             n_stc.fetch_add(1, Relaxed);
                         }
@@ -640,13 +645,14 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         );
     }
     eprintln!(
-        "ltc: done {} targets in {:.0}s | cp roots {} | confirmed mates {} | unconfirmed mates {} | PV LTC {} STC {} | errors {}",
+        "ltc: done {} targets in {:.0}s | cp roots {} | confirmed mates {} | unconfirmed mates {} | PV LTC {} LTC2 {} STC {} | errors {}",
         list.len(),
         t0.elapsed().as_secs_f64(),
         n_cp.load(Relaxed),
         n_mate.load(Relaxed),
         n_unconf.load(Relaxed),
         n_ltc.load(Relaxed),
+        n_ltc2.load(Relaxed),
         n_stc.load(Relaxed),
         errs.len()
     );
