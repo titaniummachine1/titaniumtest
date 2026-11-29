@@ -4546,3 +4546,89 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
         }
     }
 }
+
+/// Partition a `queue-relabel` TSV cleanly into N interleaved disjoint shards, skipping keys in `--done` plus a `--skip-head` buffer.
+pub fn run_split_targets(args: &[String]) -> ExitCode {
+    let (Some(targets), Some(out_prefix)) = (
+        crate::flag_str(args, "--targets"),
+        crate::flag_str(args, "--out-prefix"),
+    ) else {
+        eprintln!("usage: ti data split-targets --targets Q.tsv --out-prefix PREFIX [--done D.keys] [--shards 2] [--skip-head 25000]");
+        return ExitCode::FAILURE;
+    };
+    let shards = crate::flag_u64(args, "--shards").unwrap_or(2).max(1) as usize;
+    let skip_head = crate::flag_u64(args, "--skip-head").unwrap_or(0) as usize;
+    let done_p = crate::flag_str(args, "--done");
+    let r = || -> Result<String, String> {
+        let mut done: HashSet<u64> = HashSet::new();
+        if let Some(dp) = &done_p {
+            if std::path::Path::new(dp).exists() {
+                let txt = fs::read_to_string(dp).map_err(|e| format!("{dp}: {e}"))?;
+                for l in txt.lines().map(str::trim).filter(|s| !s.is_empty()) {
+                    if let Ok(k) = u64::from_str_radix(l, 16) {
+                        done.insert(k);
+                    }
+                }
+            }
+        }
+        let f = File::open(&targets).map_err(|e| format!("{targets}: {e}"))?;
+        use std::io::BufRead;
+        let mut rd = BufReader::with_capacity(1 << 22, f);
+        let mut hdr = String::new();
+        rd.read_line(&mut hdr).map_err(|e| e.to_string())?;
+        let mut writers: Vec<BufWriter<File>> = Vec::with_capacity(shards);
+        for s in 0..shards {
+            let p = format!("{out_prefix}_{s}.tsv");
+            if let Some(par) = std::path::Path::new(&p).parent() {
+                if !par.as_os_str().is_empty() {
+                    fs::create_dir_all(par).map_err(|e| e.to_string())?;
+                }
+            }
+            let mut w = BufWriter::with_capacity(1 << 20, File::create(&p).map_err(|e| format!("{p}: {e}"))?);
+            w.write_all(hdr.as_bytes()).map_err(|e| e.to_string())?;
+            writers.push(w);
+        }
+        let mut counts = vec![0usize; shards];
+        let (mut skipped_done, mut skipped_head) = (0usize, 0usize);
+        let mut idx = 0usize;
+        for line in rd.lines() {
+            let line = line.map_err(|e| e.to_string())?;
+            let c: Vec<&str> = line.split('\t').collect();
+            if c.len() < 4 {
+                continue;
+            }
+            let (Ok(o0), Ok(o1)) = (u64::from_str_radix(c[0].trim(), 16), u64::from_str_radix(c[1].trim(), 16)) else {
+                continue;
+            };
+            if done.contains(&pos_key(o0, o1, 0)) {
+                skipped_done += 1;
+                continue;
+            }
+            if skipped_head < skip_head {
+                skipped_head += 1;
+                continue;
+            }
+            let s = idx % shards;
+            writeln!(writers[s], "{line}").map_err(|e| e.to_string())?;
+            counts[s] += 1;
+            idx += 1;
+        }
+        for mut w in writers {
+            w.flush().map_err(|e| e.to_string())?;
+        }
+        Ok(format!(
+            "data split-targets: done_skip={skipped_done} head_buf_skip={skipped_head} -> {shards} shards {:?} (total {idx})",
+            counts
+        ))
+    };
+    match r() {
+        Ok(s) => {
+            println!("{s}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("data split-targets: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
