@@ -866,10 +866,14 @@ fn proof_value(r: &Rec) -> Option<f32> {
     }
 }
 
+pub fn d4_canon_me_opp(occ0: u64, occ1: u64, stm: u8) -> (u64, u64) {
+    let (m, o) = if stm == 0 { (occ0, occ1) } else { (occ1, occ0) };
+    (0..8).map(|k| (crate::mapper::transform_bb(m, k), crate::mapper::transform_bb(o, k))).min().unwrap()
+}
+
 /// D1613: 64-bit key of a position's D4 class (side to move, opponent; minimum over the 8 symmetries, as pool_key).
 pub fn d4_key(occ0: u64, occ1: u64, stm: u8) -> u64 {
-    let (m, o) = if stm == 0 { (occ0, occ1) } else { (occ1, occ0) };
-    let (a, b) = (0..8).map(|k| (crate::mapper::transform_bb(m, k), crate::mapper::transform_bb(o, k))).min().unwrap();
+    let (a, b) = d4_canon_me_opp(occ0, occ1, stm);
     crate::dag::splitmix(crate::dag::splitmix(a) ^ b.rotate_left(17))
 }
 
@@ -4254,6 +4258,271 @@ pub fn run_keys(args: &[String]) -> ExitCode {
         }
         Err(e) => {
             eprintln!("data keys: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Prioritize D4-canonical, D4-pooled unseen non-proven positions for node/PV relabeling:
+/// streams `--base`, excludes `--tail` + `--exclude` (all by D4 class), pools duplicate D4 rows' WDL,
+/// ranks oldest `relabel_src` tier first (`0 -> 1 -> 2 -> 200 -> other`) then largest disagreement, writes TSV.
+pub fn run_queue_relabel(args: &[String]) -> ExitCode {
+    let (Some(base), Some(tail), Some(out)) = (
+        crate::flag_str(args, "--base"),
+        crate::flag_str(args, "--tail"),
+        crate::flag_str(args, "--out"),
+    ) else {
+        eprintln!("usage: ti data queue-relabel --base STEM --tail T.tdat --out FILE.tsv [--exclude A,B,...] [--limit 5000000]");
+        return ExitCode::FAILURE;
+    };
+    let limit = crate::flag_u64(args, "--limit").unwrap_or(5_000_000) as usize;
+    let excl_spec = crate::flag_str(args, "--exclude").unwrap_or_default();
+    let tdat = |s: &str| if s.ends_with(".tdat") { s.to_string() } else { format!("{s}.tdat") };
+    let r = || -> Result<String, String> {
+        let t0 = std::time::Instant::now();
+        let tailp = tdat(&tail);
+        let tb = fs::read(&tailp).map_err(|e| format!("{tailp}: {e}"))?;
+        if tb.len() % REC != 0 {
+            return Err(format!("{tailp}: size {} not multiple of {REC}", tb.len()));
+        }
+        let mut excl: HashSet<u64> = HashSet::with_capacity(tb.len() / REC * 2);
+        for c in tb.chunks_exact(REC) {
+            let rec = Rec::from_bytes(c);
+            excl.insert(d4_key(rec.occ0, rec.occ1, rec.stm));
+        }
+        let n_tail = excl.len();
+        for part in excl_spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            if part.ends_with(".tdat") {
+                let l = fs::metadata(part).map(|m| m.len()).map_err(|e| format!("{part}: {e}"))?;
+                if l % REC as u64 != 0 {
+                    return Err(format!("{part}: bad .tdat size {l}"));
+                }
+                let mut rd = BufReader::with_capacity(1 << 22, File::open(part).map_err(|e| format!("{part}: {e}"))?);
+                let mut buf = vec![0u8; REC * 65536];
+                let rows = l / REC as u64;
+                let mut row = 0u64;
+                while row < rows {
+                    let n = ((rows - row) as usize).min(65536);
+                    rd.read_exact(&mut buf[..n * REC]).map_err(|e| e.to_string())?;
+                    for c in buf[..n * REC].chunks_exact(REC) {
+                        let rec = Rec::from_bytes(c);
+                        excl.insert(d4_key(rec.occ0, rec.occ1, rec.stm));
+                    }
+                    row += n as u64;
+                }
+            } else {
+                let f = File::open(part).map_err(|e| format!("{part}: {e}"))?;
+                use std::io::BufRead;
+                let rd = BufReader::with_capacity(1 << 22, f);
+                for (li, line) in rd.lines().enumerate() {
+                    let line = line.map_err(|e| e.to_string())?;
+                    let c: Vec<&str> = line.split('\t').collect();
+                    if c.len() == 1 {
+                        if let Ok(k) = u64::from_str_radix(c[0].trim(), 16) {
+                            excl.insert(k);
+                        }
+                        continue;
+                    }
+                    if li == 0 && line.contains("occ0") || li == 0 && line.contains("o0_hex") {
+                        continue;
+                    }
+                    // support ltc_roots (cols 2,3,4), ltc_pv (cols 3,4,5), relabel_cache (cols 0,1,2)
+                    let parsed = if c.len() >= 12 {
+                        (
+                            u64::from_str_radix(c[3].trim(), 16).ok(),
+                            u64::from_str_radix(c[4].trim(), 16).ok(),
+                            c[5].trim().parse::<u8>().ok(),
+                        )
+                    } else if c.len() >= 6 && u64::from_str_radix(c[2].trim(), 16).is_ok() {
+                        (
+                            u64::from_str_radix(c[2].trim(), 16).ok(),
+                            u64::from_str_radix(c[3].trim(), 16).ok(),
+                            c[4].trim().parse::<u8>().ok(),
+                        )
+                    } else if c.len() >= 3 {
+                        (
+                            u64::from_str_radix(c[0].trim(), 16).ok(),
+                            u64::from_str_radix(c[1].trim(), 16).ok(),
+                            c[2].trim().parse::<u8>().ok(),
+                        )
+                    } else {
+                        (None, None, None)
+                    };
+                    if let (Some(o0), Some(o1), Some(turn)) = parsed {
+                        excl.insert(d4_key(o0, o1, turn));
+                    }
+                }
+            }
+        }
+        eprintln!("queue-relabel: {n_tail} tail + {} total D4 exclusion keys loaded in {:.1}s", excl.len(), t0.elapsed().as_secs_f64());
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct RawRow {
+            cm: u64,
+            co: u64,
+            cp: f32,
+            cp5k: f32,
+            out: f32,
+            wsum: f32,
+            tier: u8,
+            ply: u8,
+        }
+        let tier_rank = |src: u8| -> u8 {
+            match src {
+                0 => 0,
+                1 => 1,
+                2 => 2,
+                200 => 3,
+                other => 4u8.saturating_add(other.min(200)),
+            }
+        };
+        let path = tdat(&base);
+        let l = fs::metadata(&path).map(|m| m.len()).map_err(|e| format!("{path}: {e}"))?;
+        if l % REC as u64 != 0 {
+            return Err(format!("{path}: bad .tdat size {l}"));
+        }
+        let rows = l / REC as u64;
+        let mut raw: Vec<RawRow> = Vec::with_capacity((rows as usize).min(60_000_000));
+        let mut rd = BufReader::with_capacity(1 << 22, File::open(&path).map_err(|e| format!("{path}: {e}"))?);
+        let mut buf = vec![0u8; REC * 65536];
+        let (mut row, mut skip_proven, mut skip_ltc, mut skip_excl) = (0u64, 0u64, 0u64, 0u64);
+        while row < rows {
+            let n = ((rows - row) as usize).min(65536);
+            rd.read_exact(&mut buf[..n * REC]).map_err(|e| e.to_string())?;
+            for c in buf[..n * REC].chunks_exact(REC) {
+                let rec = Rec::from_bytes(c);
+                if rec.proof_kind != 0 || rec.cp.abs() >= 98_000.0 {
+                    skip_proven += 1;
+                    continue;
+                }
+                if rec.relabel_src == 5 {
+                    skip_ltc += 1;
+                    continue;
+                }
+                let (cm, co) = d4_canon_me_opp(rec.occ0, rec.occ1, rec.stm);
+                let dk = crate::dag::splitmix(crate::dag::splitmix(cm) ^ co.rotate_left(17));
+                if excl.contains(&dk) {
+                    skip_excl += 1;
+                    continue;
+                }
+                let w = rec.wsum.max(1.0);
+                let stones = (cm | co).count_ones().saturating_sub(4).min(255) as u8;
+                raw.push(RawRow {
+                    cm,
+                    co,
+                    cp: rec.cp,
+                    cp5k: rec.cp5k,
+                    out: rec.outcome.clamp(0.0, 1.0),
+                    wsum: w,
+                    tier: tier_rank(rec.relabel_src),
+                    ply: stones,
+                });
+            }
+            row += n as u64;
+        }
+        eprintln!("queue-relabel: scanned {rows} rows in {:.1}s -> {} candidate occurrences (skip proven={skip_proven}, ltc={skip_ltc}, excl={skip_excl})", t0.elapsed().as_secs_f64(), raw.len());
+
+        raw.sort_unstable_by_key(|x| (x.cm, x.co));
+
+        #[derive(Clone, Copy)]
+        struct Agg {
+            cm: u64,
+            co: u64,
+            tier: u8,
+            ply: u8,
+            disagree: f32,
+        }
+        let mut pooled: Vec<Agg> = Vec::with_capacity(raw.len());
+        let mut i = 0;
+        while i < raw.len() {
+            let cm = raw[i].cm;
+            let co = raw[i].co;
+            let mut j = i + 1;
+            let mut w_tot = raw[i].wsum;
+            let mut wo_tot = raw[i].wsum * raw[i].out;
+            let mut min_t = raw[i].tier;
+            let mut ply = raw[i].ply;
+            let mut best_cp = raw[i].cp;
+            let mut best_t = raw[i].tier;
+            let mut max_c_diff = if raw[i].cp5k != 0.0 { (raw[i].cp - raw[i].cp5k).abs() } else { 0.0 };
+            while j < raw.len() && raw[j].cm == cm && raw[j].co == co {
+                let r = &raw[j];
+                w_tot += r.wsum;
+                wo_tot += r.wsum * r.out;
+                if r.tier < min_t {
+                    min_t = r.tier;
+                }
+                if r.tier >= best_t {
+                    best_t = r.tier;
+                    best_cp = r.cp;
+                }
+                if r.cp5k != 0.0 {
+                    let d = (r.cp - r.cp5k).abs();
+                    if d > max_c_diff {
+                        max_c_diff = d;
+                    }
+                }
+                if r.ply < ply {
+                    ply = r.ply;
+                }
+                j += 1;
+            }
+            let p = (wo_tot / w_tot.max(1e-6)).clamp(0.002, 0.998);
+            let out_cp = 400.0 * (p / (1.0 - p)).ln();
+            let dis = (best_cp - out_cp).abs().max(max_c_diff);
+            pooled.push(Agg { cm, co, tier: min_t, ply, disagree: dis });
+            i = j;
+        }
+        drop(raw);
+
+        let n_d4 = pooled.len();
+        let take = limit.min(n_d4);
+        if take < n_d4 {
+            pooled.select_nth_unstable_by(take, |a, b| {
+                a.tier.cmp(&b.tier).then_with(|| b.disagree.total_cmp(&a.disagree))
+            });
+            pooled.truncate(take);
+        }
+        pooled.sort_unstable_by(|a, b| a.tier.cmp(&b.tier).then_with(|| b.disagree.total_cmp(&a.disagree)));
+
+        if let Some(parent) = std::path::Path::new(&out).parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+        }
+        let tmp = format!("{out}.tmp");
+        {
+            let mut w = BufWriter::with_capacity(1 << 22, File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?);
+            writeln!(w, "o0_hex\to1_hex\tturn\tply\ttier\tdisagree_cp").map_err(|e| e.to_string())?;
+            for a in &pooled {
+                writeln!(w, "{:016x}\t{:016x}\t0\t{}\t{}\t{:.1}", a.cm, a.co, a.ply, a.tier, a.disagree)
+                    .map_err(|e| e.to_string())?;
+            }
+            w.flush().map_err(|e| e.to_string())?;
+        }
+        fs::rename(&tmp, &out).map_err(|e| format!("rename -> {out}: {e}"))?;
+        let mut by_tier = [0usize; 5];
+        for a in &pooled {
+            by_tier[(a.tier as usize).min(4)] += 1;
+        }
+        Ok(format!(
+            "data queue-relabel: {n_d4} unseen D4 classes -> wrote {take} prioritized targets to {out} in {:.1}s (tiers t0={} t1={} t2={} t200={} other={})",
+            t0.elapsed().as_secs_f64(),
+            by_tier[0],
+            by_tier[1],
+            by_tier[2],
+            by_tier[3],
+            by_tier[4]
+        ))
+    };
+    match r() {
+        Ok(s) => {
+            println!("{s}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("data queue-relabel: {e}");
             ExitCode::FAILURE
         }
     }

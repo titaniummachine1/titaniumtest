@@ -233,9 +233,13 @@ impl Uai {
     fn send(&mut self, s: &str) -> Result<(), String> {
         self.inp.write_all(s.as_bytes()).and_then(|_| self.inp.flush()).map_err(|e| e.to_string())
     }
-    fn search(&mut self, fen: &str, ms: u64) -> Result<(Vec<Info>, String, u128), String> {
+    fn search(&mut self, fen: &str, ms: u64, nodes: Option<u64>) -> Result<(Vec<Info>, String, u128), String> {
         let t0 = std::time::Instant::now();
-        self.send(&format!("position fen {fen}\ngo movetime {ms}\n"))?;
+        let go = match nodes {
+            Some(n) => format!("position fen {fen}\ngo nodes {n}\n"),
+            None => format!("position fen {fen}\ngo movetime {ms}\n"),
+        };
+        self.send(&go)?;
         let mut infos: Vec<Info> = Vec::new();
         let mut best = String::new();
         loop {
@@ -295,15 +299,18 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         "C:/gitProjects/mainpromo-ataxx/target/x86_64-pc-windows-gnu/release/titanium-cli.exe".into()
     });
     let ms = n("--ms", 1000).max(20);
+    let nodes_lim = f("--nodes").and_then(|v| v.parse::<u64>().ok()).filter(|&x| x > 0);
     let threads = n("--threads", 1).max(1) as usize;
     let limit = n("--limit", u64::MAX).min(usize::MAX as u64) as usize;
     let excl: HashSet<u64> = match f("--exclude") {
         Some(p) => {
-            let txt = std::fs::read_to_string(&p).map_err(|e| format!("{p}: {e}"))?;
             let mut s = HashSet::new();
-            for l in txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
-                if let Ok(k) = u64::from_str_radix(l, 16) {
-                    s.insert(k);
+            for part in p.split(',').map(str::trim).filter(|x| !x.is_empty()) {
+                let txt = std::fs::read_to_string(part).map_err(|e| format!("{part}: {e}"))?;
+                for l in txt.lines().map(str::trim).filter(|l| !l.is_empty()) {
+                    if let Ok(k) = u64::from_str_radix(l, 16) {
+                        s.insert(k);
+                    }
                 }
             }
             eprintln!("ltc: {} exclusion keys from {p}", s.len());
@@ -317,10 +324,13 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         return Err(format!("{tailp}: size {} is not a multiple of 48", tb.len()));
     }
     let mut tailset: HashSet<u64> = HashSet::with_capacity(tb.len() / 48);
+    let mut taild4: HashSet<u64> = HashSet::with_capacity(tb.len() / 48);
     for c in tb.chunks_exact(48) {
         let o0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
         let o1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+        let stm = c[40];
         tailset.insert(crate::gamedata::pos_key(o0, o1, 0));
+        taild4.insert(crate::gamedata::d4_key(o0, o1, stm));
     }
     let txt = std::fs::read_to_string(&targets).map_err(|e| format!("{targets}: {e}"))?;
     let mut list: Vec<(u64, u64, u8, u32)> = Vec::new(); // occ0, occ1, turn, ply
@@ -339,19 +349,24 @@ fn run_targets(args: &[String]) -> Result<(), String> {
             break;
         }
         let c: Vec<&str> = line.split('\t').collect();
-        if c.len() < 8 || c[6] != "drop" {
+        let (o0_s, o1_s, turn_s, ply_s) = if c.len() >= 8 && c[6] == "drop" {
+            (c[0], c[1], c[5], c[3])
+        } else if c.len() >= 4 && u64::from_str_radix(c[0].trim(), 16).is_ok() {
+            (c[0], c[1], c[2], c[3])
+        } else {
             continue;
-        }
+        };
         let (Ok(o0), Ok(o1), Ok(turn)) = (
-            u64::from_str_radix(c[0].trim(), 16),
-            u64::from_str_radix(c[1].trim(), 16),
-            c[5].parse::<u8>(),
+            u64::from_str_radix(o0_s.trim(), 16),
+            u64::from_str_radix(o1_s.trim(), 16),
+            turn_s.trim().parse::<u8>(),
         ) else {
             continue;
         };
         lines += 1;
         let k = crate::gamedata::pos_key(o0, o1, 0);
-        if excl.contains(&k) {
+        let dk = crate::gamedata::d4_key(o0, o1, turn);
+        if excl.contains(&k) || excl.contains(&dk) {
             skipped_excl += 1;
             continue;
         }
@@ -363,11 +378,14 @@ fn run_targets(args: &[String]) -> Result<(), String> {
             dup += 1;
             continue;
         }
-        list.push((o0, o1, turn, c[3].parse().unwrap_or(0)));
+        list.push((o0, o1, turn, ply_s.trim().parse().unwrap_or(0)));
     }
     let hits = list
         .iter()
-        .filter(|&&(o0, o1, ..)| tailset.contains(&crate::gamedata::pos_key(o0, o1, 0)))
+        .filter(|&&(o0, o1, turn, _)| {
+            tailset.contains(&crate::gamedata::pos_key(o0, o1, 0))
+                || taild4.contains(&crate::gamedata::d4_key(o0, o1, turn))
+        })
         .count();
     if hits > 0 {
         return Err(format!(
@@ -375,8 +393,12 @@ fn run_targets(args: &[String]) -> Result<(), String> {
             list.len()
         ));
     }
+    let budget_desc = match nodes_lim {
+        Some(n) => format!("{n} nodes"),
+        None => format!("{ms} ms"),
+    };
     eprintln!(
-        "ltc: {} drop targets ({} read, {} duplicate, {} excluded as already labelled, 0 in the tail) | {ms} ms | {threads} threads -> {out}.tsv",
+        "ltc: {} drop targets ({} read, {} duplicate, {} excluded as already labelled, 0 in the tail) | {budget_desc} | {threads} threads -> {out}.tsv",
         list.len(),
         lines,
         dup,
@@ -469,6 +491,8 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         }
         Ok(())
     };
+    let flush_step = if nodes_lim.is_some() { 5000 } else { 500 };
+    let print_step = if nodes_lim.is_some() { 2000 } else { 100 };
     let maybe_flush = |d: usize| {
         let due = {
             let mut lf = last_flush.lock().unwrap();
@@ -479,7 +503,7 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                 false
             }
         };
-        if due || d % 500 == 0 {
+        if due || d % flush_step == 0 {
             if let Err(e) = flush(true) {
                 errs.lock().unwrap().push(format!("flush: {e}"));
             }
@@ -508,7 +532,7 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                     let opp = if turn == 0 { o1 } else { o0 };
                     let b = Board::from_occ(me, opp, 0, turn);
                     let fen = b.to_ataxx_fen();
-                    let (infos, best, ms_taken) = match u.search(&fen, ms) {
+                    let (infos, best, ms_taken) = match u.search(&fen, ms, nodes_lim) {
                         Ok(x) => x,
                         Err(e) => {
                             errs.lock().unwrap().push(format!("target {i}: {e}"));
@@ -624,7 +648,7 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                         errs.lock().unwrap().push(format!("done write: {e}"));
                     }
                     let d = done.fetch_add(1, Relaxed) + 1;
-                    if d % 100 == 0 {
+                    if d % print_step == 0 {
                         eprintln!("ltc: {d}/{} targets, {:.0}s", list.len(), t0.elapsed().as_secs_f64());
                     }
                     maybe_flush(d);

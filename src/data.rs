@@ -387,6 +387,7 @@ pub fn run_data(args: &[String]) -> ExitCode {
         Some("fp") => crate::gamedata::run_fp(args),
         Some("bestmove") => crate::gamedata::run_bestmove(args),
         Some("stitch") => crate::gamedata::run_stitch(args),
+        Some("queue-relabel") => crate::gamedata::run_queue_relabel(args),
         _ => {
             eprintln!("usage: ti data <pack|sample|mix|stats|check-targets|check-leak|chains|lambda|chain-audit|pack-games|games-stat|games-tdat|ltc-merge|bestmove> ...");
             ExitCode::FAILURE

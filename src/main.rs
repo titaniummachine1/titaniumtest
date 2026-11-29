@@ -446,6 +446,10 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
     let nn: &Nnue = owned_net.as_ref().unwrap_or_else(|| Nnue::bundled_static());
 
     fs::create_dir_all(&out_dir).expect("relabel: create out_dir");
+    if let Some(f) = stopctl::requested(Some(Path::new(&out_dir))) {
+        eprintln!("relabel: stop file {f} exists: remove it to run");
+        return ExitCode::FAILURE;
+    }
     let data = fs::read(&bin_path).unwrap_or_else(|e| panic!("relabel: read {bin_path}: {e}"));
     let total_rows = data.len() / 25;
     let total_chunks = (total_rows + RELABEL_CHUNK_SIZE - 1) / RELABEL_CHUNK_SIZE;
@@ -469,7 +473,14 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
     );
 
     let t0 = Instant::now();
+    let aborted = std::sync::atomic::AtomicBool::new(false);
+    let stop_dir = Path::new(&out_dir);
     for (k, &cid) in todo_chunks.iter().enumerate() {
+        let kept = done_init + k;
+        if let Some(f) = stopctl::requested(Some(stop_dir)) {
+            println!("relabel: STOPPED cleanly by {f} before chunk {cid} ({kept}/{total_chunks} chunks kept)");
+            return ExitCode::SUCCESS;
+        }
         let p_c = format!("{out_dir}/c_{cid}.txt");
         if Path::new(&p_c).exists() {
             continue;
@@ -486,6 +497,7 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
                 let data_ref = &data;
                 let results_ref = &results;
                 let next_idx_ref = &next_idx;
+                let aborted_ref = &aborted;
                 sc.spawn(move || {
                     let mut searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
                     searcher.set_nnue(Some(nn));
@@ -495,6 +507,10 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
                         max_depth: u8::MAX,
                     };
                     loop {
+                        if aborted_ref.load(Ordering::Relaxed) || stopctl::requested(Some(stop_dir)).is_some() {
+                            aborted_ref.store(true, Ordering::Relaxed);
+                            break;
+                        }
                         let i = next_idx_ref.fetch_add(32, Ordering::Relaxed);
                         if i >= count {
                             break;
@@ -512,6 +528,10 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
                 });
             }
         });
+        if aborted.load(Ordering::Relaxed) {
+            println!("relabel: STOPPED cleanly during chunk {cid} (partial chunk discarded; {kept}/{total_chunks} chunks kept)");
+            return ExitCode::SUCCESS;
+        }
 
         let mut out_str = String::with_capacity(count * 16);
         for slot in &results {
