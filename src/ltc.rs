@@ -300,6 +300,13 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     });
     let ms = n("--ms", 1000).max(20);
     let nodes_lim = f("--nodes").and_then(|v| v.parse::<u64>().ok()).filter(|&x| x > 0);
+    let stc_only = match f("--tier").as_deref() {
+        Some("stc") | Some("STC") => true,
+        Some("ltc") | Some("LTC") => false,
+        Some("auto") | None => nodes_lim.map_or(false, |nl| nl < 100_000) || (nodes_lim.is_none() && ms < 250),
+        Some(other) => return Err(format!("ltc: invalid --tier {other} (expected stc|ltc|auto)")),
+    };
+    let root_tier = if stc_only { "STC" } else { "LTC" };
     let threads = n("--threads", 1).max(1) as usize;
     let limit = n("--limit", u64::MAX).min(usize::MAX as u64) as usize;
     let excl: HashSet<u64> = match f("--exclude") {
@@ -396,8 +403,8 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         ));
     }
     let budget_desc = match nodes_lim {
-        Some(n) => format!("{n} nodes"),
-        None => format!("{ms} ms"),
+        Some(n) => format!("{n} nodes [tier={root_tier}]"),
+        None => format!("{ms} ms [tier={root_tier}]"),
     };
     eprintln!(
         "ltc: {} drop targets ({} read, {} duplicate, {} excluded as already labelled, 0 in the tail) | {budget_desc} | {threads} threads -> {out}.tsv",
@@ -419,7 +426,7 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     let errs: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let last_flush = Mutex::new(std::time::Instant::now());
     // D1700: incremental outputs — a crash or kill loses at most ~500 targets, never a multi-hour run
-    const ROOT_HEADER: &[u8] = b"game\tply\tocc0\tocc1\tturn\tstones\tscore\tdepth\tnodes\tms\tmove\tcode\n";
+    const ROOT_HEADER: &[u8] = b"game\tply\tocc0\tocc1\tturn\tstones\tscore\tdepth\tnodes\tms\tmove\tcode\ttier\n";
     const PV_HEADER: &[u8] = b"root\troot_ply\tply\tocc0\tocc1\tturn\tstones\tscore\trem_depth\ttag\troot_depth\tmove\n";
     let root_path = format!("{out}.tsv");
     let open = |p: &str| -> Result<std::fs::File, String> {
@@ -550,8 +557,16 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                     let last = it.next().cloned();
                     let prev = it.next().cloned();
                     let Some(last) = last else {
-                        errs.lock().unwrap().push(format!("target {i}: no info line"));
-                        done.fetch_add(1, Relaxed);
+                        if best == "0000" {
+                            if let Err(e) = done_out.lock().unwrap().write_all(format!("{tk:016x}\n").as_bytes()) {
+                                errs.lock().unwrap().push(format!("done write: {e}"));
+                            }
+                            let d = done.fetch_add(1, Relaxed) + 1;
+                            maybe_flush(d);
+                        } else {
+                            errs.lock().unwrap().push(format!("target {i}: no info line (best={best})"));
+                            done.fetch_add(1, Relaxed);
+                        }
                         continue;
                     };
                     if let Some(m) = last.mate {
@@ -599,7 +614,7 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                     let stones = (b.occ[0] | b.occ[1]).count_ones();
                     {
                         let line = format!(
-                            "{i}\t{ply}\t{o0:016x}\t{o1:016x}\t{turn}\t{stones}\t{cp}\t{}\t{}\t{ms_taken}\t{mv}\t{code}\n",
+                            "{i}\t{ply}\t{o0:016x}\t{o1:016x}\t{turn}\t{stones}\t{cp}\t{}\t{}\t{ms_taken}\t{mv}\t{code}\t{root_tier}\n",
                             last.depth, last.nodes
                         );
                         if let Err(e) = root_out.lock().unwrap().write_all(line.as_bytes()) {
@@ -616,7 +631,9 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                             break;
                         }
                         let rem = depth - k;
-                        let tag = if k <= 4 && rem >= 8 {
+                        let tag = if stc_only {
+                            if rem >= 5 { "STC" } else { continue }
+                        } else if k <= 4 && rem >= 8 {
                             "LTC"
                         } else if rem >= 8 {
                             "LTC2"

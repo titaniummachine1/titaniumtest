@@ -3613,13 +3613,27 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
         // labels -> one score per position key; mate scores (the |cp| >= 98000 proof sentinel) are never labels
         let txt = fs::read_to_string(&labels).map_err(|e| format!("{labels}: {e}"))?;
         let mut map: HashMap<u64, i32> = HashMap::new();
-        let (mut n_lines, mut n_mate, mut n_dup, mut n_bad) = (0u64, 0u64, 0u64, 0u64);
+        let (mut n_lines, mut n_mate, mut n_dup, mut n_bad, mut n_stc_tag, mut n_nodes_samp, mut n_stc_nodes) =
+            (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
         for line in txt.lines().skip(1).take(limit.min(usize::MAX as u64) as usize) {
             n_lines += 1;
             let c: Vec<&str> = line.split('\t').collect();
             if c.len() < 7 {
                 n_bad += 1;
                 continue;
+            }
+            if (c.len() >= 13 && c[12].eq_ignore_ascii_case("STC")) || (c.len() >= 10 && c[9].eq_ignore_ascii_case("STC")) {
+                n_stc_tag += 1;
+            }
+            if c.len() >= 9 && n_nodes_samp < 5000 {
+                if let Ok(nd) = c[8].trim().parse::<u64>() {
+                    if nd > 0 {
+                        n_nodes_samp += 1;
+                        if nd < 100_000 {
+                            n_stc_nodes += 1;
+                        }
+                    }
+                }
             }
             let (Some(o0), Some(o1), Ok(sc)) = (
                 u64::from_str_radix(c[2], 16).ok(),
@@ -3644,6 +3658,11 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
                     }
                 }
             }
+        }
+        if n_stc_tag > 0 || (n_nodes_samp >= 50 && n_stc_nodes * 2 > n_nodes_samp) {
+            return Err(format!(
+                "{labels} contains STC labels (stc_tag={n_stc_tag}, sub-100k-node rows={n_stc_nodes}/{n_nodes_samp}); refusing ltc-merge (never mix STC into relabel_src=5 LTC!)"
+            ));
         }
         // D1695 guard: no usable label position may exist inside the held-out tail
         let tb = fs::read(tdat(&tail)).map_err(|e| format!("{}: {e}", tdat(&tail)))?;
