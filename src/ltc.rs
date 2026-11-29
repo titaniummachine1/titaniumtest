@@ -329,7 +329,8 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         let o0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
         let o1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
         let stm = c[40];
-        tailset.insert(crate::gamedata::pos_key(o0, o1, 0));
+        let (me, opp) = if stm == 0 { (o0, o1) } else { (o1, o0) };
+        tailset.insert(crate::gamedata::pos_key(me, opp, 0));
         taild4.insert(crate::gamedata::d4_key(o0, o1, stm));
     }
     let txt = std::fs::read_to_string(&targets).map_err(|e| format!("{targets}: {e}"))?;
@@ -383,7 +384,8 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     let hits = list
         .iter()
         .filter(|&&(o0, o1, turn, _)| {
-            tailset.contains(&crate::gamedata::pos_key(o0, o1, 0))
+            let (me, opp) = if turn == 0 { (o0, o1) } else { (o1, o0) };
+            tailset.contains(&crate::gamedata::pos_key(me, opp, 0))
                 || taild4.contains(&crate::gamedata::d4_key(o0, o1, turn))
         })
         .count();
