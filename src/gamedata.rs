@@ -4291,11 +4291,14 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
         crate::flag_str(args, "--tail"),
         crate::flag_str(args, "--out"),
     ) else {
-        eprintln!("usage: ti data queue-relabel --base STEM --tail T.tdat --out FILE.tsv [--exclude A,B,...] [--limit 4000000] [--disagree static|outcome] [--threads 6]");
+        eprintln!("usage: ti data queue-relabel --base STEM --tail T.tdat --out FILE.tsv [--exclude A,B,...] [--limit 4000000] [--disagree static|outcome] [--min-disagree 0] [--min-stones 0] [--include-ltc] [--threads 6]");
         return ExitCode::FAILURE;
     };
     let limit = crate::flag_u64(args, "--limit").unwrap_or(5_000_000) as usize;
     let disagree_mode = crate::flag_str(args, "--disagree").unwrap_or_else(|| "static".into());
+    let min_disagree = crate::flag_str(args, "--min-disagree").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
+    let min_stones = crate::flag_u64(args, "--min-stones").unwrap_or(0) as u32;
+    let include_ltc = crate::has_flag(args, "--include-ltc");
     let threads = crate::flag_u64(args, "--threads").unwrap_or(6).max(1) as usize;
     let tier_first = crate::has_flag(args, "--tier-first");
     let excl_spec = crate::flag_str(args, "--exclude").unwrap_or_default();
@@ -4418,8 +4421,12 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
                     skip_proven += 1;
                     continue;
                 }
-                if rec.relabel_src == 5 {
+                if !include_ltc && rec.relabel_src == 5 {
                     skip_ltc += 1;
+                    continue;
+                }
+                let st_cnt = (rec.occ0 | rec.occ1).count_ones();
+                if st_cnt < min_stones {
                     continue;
                 }
                 let (cm, co) = d4_canon_me_opp(rec.occ0, rec.occ1, rec.stm);
@@ -4549,6 +4556,9 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
             );
         }
 
+        if min_disagree > 0.0 {
+            pooled.retain(|a| a.disagree >= min_disagree);
+        }
         let n_d4 = pooled.len();
         let cmp_q = |a: &Agg, b: &Agg| {
             if tier_first {
