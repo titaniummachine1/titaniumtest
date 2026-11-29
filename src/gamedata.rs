@@ -4284,17 +4284,20 @@ pub fn run_keys(args: &[String]) -> ExitCode {
 
 /// Prioritize D4-canonical, D4-pooled unseen non-proven positions for node/PV relabeling:
 /// streams `--base`, excludes `--tail` + `--exclude` (all by D4 class), pools duplicate D4 rows' WDL,
-/// ranks oldest `relabel_src` tier first (`0 -> 1 -> 2 -> 200 -> other`) then largest disagreement, writes TSV.
+/// ranks either by `|current_static_eval - row_stc_cp|` (`--disagree static`, default) or oldest tier + outcome diff (`--disagree outcome`), writes TSV.
 pub fn run_queue_relabel(args: &[String]) -> ExitCode {
     let (Some(base), Some(tail), Some(out)) = (
         crate::flag_str(args, "--base"),
         crate::flag_str(args, "--tail"),
         crate::flag_str(args, "--out"),
     ) else {
-        eprintln!("usage: ti data queue-relabel --base STEM --tail T.tdat --out FILE.tsv [--exclude A,B,...] [--limit 5000000]");
+        eprintln!("usage: ti data queue-relabel --base STEM --tail T.tdat --out FILE.tsv [--exclude A,B,...] [--limit 4000000] [--disagree static|outcome] [--threads 6]");
         return ExitCode::FAILURE;
     };
     let limit = crate::flag_u64(args, "--limit").unwrap_or(5_000_000) as usize;
+    let disagree_mode = crate::flag_str(args, "--disagree").unwrap_or_else(|| "static".into());
+    let threads = crate::flag_u64(args, "--threads").unwrap_or(6).max(1) as usize;
+    let tier_first = crate::has_flag(args, "--tier-first");
     let excl_spec = crate::flag_str(args, "--exclude").unwrap_or_default();
     let tdat = |s: &str| if s.ends_with(".tdat") { s.to_string() } else { format!("{s}.tdat") };
     let r = || -> Result<String, String> {
@@ -4450,6 +4453,8 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
             co: u64,
             tier: u8,
             ply: u8,
+            stc_cp: f32,
+            cp5k: f32,
             disagree: f32,
         }
         let mut pooled: Vec<Agg> = Vec::with_capacity(raw.len());
@@ -4463,6 +4468,7 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
             let mut min_t = raw[i].tier;
             let mut ply = raw[i].ply;
             let mut best_cp = raw[i].cp;
+            let mut best_cp5k = raw[i].cp5k;
             let mut best_t = raw[i].tier;
             let mut max_c_diff = if raw[i].cp5k != 0.0 { (raw[i].cp - raw[i].cp5k).abs() } else { 0.0 };
             while j < raw.len() && raw[j].cm == cm && raw[j].co == co {
@@ -4475,6 +4481,9 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
                 if r.tier >= best_t {
                     best_t = r.tier;
                     best_cp = r.cp;
+                    if r.cp5k != 0.0 {
+                        best_cp5k = r.cp5k;
+                    }
                 }
                 if r.cp5k != 0.0 {
                     let d = (r.cp - r.cp5k).abs();
@@ -4490,20 +4499,70 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
             let p = (wo_tot / w_tot.max(1e-6)).clamp(0.002, 0.998);
             let out_cp = 400.0 * (p / (1.0 - p)).ln();
             let dis = (best_cp - out_cp).abs().max(max_c_diff);
-            pooled.push(Agg { cm, co, tier: min_t, ply, disagree: dis });
+            pooled.push(Agg {
+                cm,
+                co,
+                tier: min_t,
+                ply,
+                stc_cp: best_cp,
+                cp5k: best_cp5k,
+                disagree: dis,
+            });
             i = j;
         }
         drop(raw);
 
+        if disagree_mode == "static" {
+            let t_st = std::time::Instant::now();
+            let nn = titanium::nnue::Nnue::bundled_static();
+            let next_idx = std::sync::atomic::AtomicUsize::new(0);
+            let n_all = pooled.len();
+            let pooled_ptr = pooled.as_mut_ptr() as usize;
+            let next_ref = &next_idx;
+            std::thread::scope(|sc| {
+                for _ in 0..threads {
+                    sc.spawn(move || {
+                        let slice = unsafe { std::slice::from_raw_parts_mut(pooled_ptr as *mut Agg, n_all) };
+                        loop {
+                            let lo = next_ref.fetch_add(4096, std::sync::atomic::Ordering::Relaxed);
+                            if lo >= n_all {
+                                break;
+                            }
+                            let hi = (lo + 4096).min(n_all);
+                            for a in &mut slice[lo..hi] {
+                                let b = titanium::Board::from_occ(a.cm, a.co, 0, 0);
+                                let h = if nn.v2 { titanium::search::evaluate(&b, None, false) } else { 0 };
+                                let (st_cp, _) = nn.eval_with_dis(&b, h);
+                                let st = st_cp as f32;
+                                // compare current static NNUE against dataset STC score (row.cp and row.cp5k anchor)
+                                let d1 = (st - a.stc_cp).abs();
+                                let d2 = if a.cp5k != 0.0 { (st - a.cp5k).abs() } else { 0.0 };
+                                a.disagree = d1.max(d2);
+                            }
+                        }
+                    });
+                }
+            });
+            eprintln!(
+                "queue-relabel: evaluated current static NNUE across {n_all} unseen D4 classes on {threads} threads in {:.1}s",
+                t_st.elapsed().as_secs_f64()
+            );
+        }
+
         let n_d4 = pooled.len();
+        let cmp_q = |a: &Agg, b: &Agg| {
+            if tier_first {
+                a.tier.cmp(&b.tier).then_with(|| b.disagree.total_cmp(&a.disagree))
+            } else {
+                b.disagree.total_cmp(&a.disagree).then_with(|| a.tier.cmp(&b.tier))
+            }
+        };
         let take = limit.min(n_d4);
         if take < n_d4 {
-            pooled.select_nth_unstable_by(take, |a, b| {
-                a.tier.cmp(&b.tier).then_with(|| b.disagree.total_cmp(&a.disagree))
-            });
+            pooled.select_nth_unstable_by(take, cmp_q);
             pooled.truncate(take);
         }
-        pooled.sort_unstable_by(|a, b| a.tier.cmp(&b.tier).then_with(|| b.disagree.total_cmp(&a.disagree)));
+        pooled.sort_unstable_by(cmp_q);
 
         if let Some(parent) = std::path::Path::new(&out).parent() {
             if !parent.as_os_str().is_empty() {
