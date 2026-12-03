@@ -8,8 +8,20 @@
 //! Rules: Botzone. The game ends the moment either side is stuck and the mobile side absorbs the empties
 //! (`bz_over` / `bz_counts`), so no pass is ever emitted.
 //!
-//!   ti gen --out STEM [--games 500] [--nodes 5000 (minimum)] [--threads auto]
+//!   ti gen --out STEM [--games 500] [--unsafe-fixed-nodes N] [--threads auto]
 //!          [--seq-dag DB (default data/dag/seq_dag.db)] [--src NAME] [--book FILE] [--book0 N]
+//!          [--label-dump FILE]
+//!
+//! LAWS A12 (D927): the engine is the current main, proved before the first game by `genguard::require_main_engine`
+//! (node-for-node equal to the main gate exe); --network / --policy / --tt-bits / --time-ms are refused, TT = 2^22;
+//! weakening via --unsafe-fixed-nodes is explicit opt-in only and is NEVER used for training data.
+//!
+//! WHY armD IS THE DEFAULT (DO NOT SIMPLIFY — see crate::armlabel + D1827):
+//! fixed 5k-node labels bake the D1944/D1948 late-game compression blind spot into training
+//! (v29 static sits at +-100 where mates live at +-1995x). armD greedy-regret costs a mean
+//! ~2,638 nodes/label (med 779, p90 7898) — 4.89x cheaper than Arm C — because ~49% of
+//! positions exit at R1_quiet depth 2. Reverting the default to fixed nodes reinstates
+//! the blind spot AND burns ~5x the label compute.
 //!
 //! LAWS A12 (D927): the engine is ALWAYS the current main, proved before the first game by `genguard::require_main_engine`
 //! (node-for-node equal to the main gate exe); --network / --policy / --tt-bits / --time-ms are refused, TT = 2^22,
@@ -152,11 +164,24 @@ struct Counters {
     dag_retries: AtomicU64,
     /// games whose complete sequence was already in the DAG (not written to the file)
     dup_games: AtomicU64,
+    /// D24 armD labels produced via the shared label_position entry point
+    armd_labels: AtomicU64,
+    /// armD labels that hit the 40k fuse with no rule firing
+    armd_fuse: AtomicU64,
+    /// poison drops (unconfirmed mates / mate-scale cliffs; never trained on)
+    armd_poison: AtomicU64,
+    /// too-easy skips (forced wins; proof territory, never trained on)
+    armd_skipped: AtomicU64,
+    /// armD label nodes spent in total (canary: compare vs ~2,638/row reference)
+    armd_nodes: AtomicU64,
+    /// reason histogram for the canary report
+    armd_reasons: Mutex<HashMap<&'static str, u64>>,
 }
 
 pub fn run_gen(args: &[String]) -> ExitCode {
     let Some(out) = crate::flag_str(args, "--out") else {
-        eprintln!("usage: ti gen --out STEM [--games 500] [--nodes 5000 (minimum)] [--threads auto] [--seq-dag DB] [--src NAME] [--book FILE] [--book0 N] [--stop-file PATH (default: STOP in the --out folder)]");
+        eprintln!("usage: ti gen --out STEM [--games 500] [--unsafe-fixed-nodes N] [--threads auto] [--seq-dag DB] [--src NAME] [--book FILE] [--book0 N] [--stop-file PATH (default: STOP in the --out folder)] [--label-dump FILE]");
+        eprintln!("  default labels: armD greedy-regret (D1827, shared with ti ltc); fixed-budget labels require explicit --unsafe-fixed-nodes N (never for training data)");
         return ExitCode::FAILURE;
     };
     // D1174: clean stop. Before each new game the threads look for this file; if it exists no new game starts.
@@ -164,6 +189,25 @@ pub fn run_gen(args: &[String]) -> ExitCode {
         let dir = std::path::Path::new(&out).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
         dir.join("STOP").to_string_lossy().into_owned()
     });
+    // Optional per-position label dump (canary + audits). Carries the ABSOLUTE position
+    // (occ_black, occ_white, turn) so the D24 canary can feed the exact same triples to
+    // ti ltc (converted to its mover-relative input convention) and require bit-identical
+    // (score, nodes, depth, reason, decision, best-code) back.
+    let label_dump: Option<std::sync::Mutex<std::io::BufWriter<std::fs::File>>> = match crate::flag_str(args, "--label-dump") {
+        Some(p) => match std::fs::File::create(&p) {
+            Ok(f) => {
+                let mut w = std::io::BufWriter::new(f);
+                use std::io::Write as _;
+                let _ = writeln!(w, "game\tply\tocc_black\tocc_white\tturn\tscore\tnodes\tdepth\treason\tdecision\tbest_code");
+                Some(std::sync::Mutex::new(w))
+            }
+            Err(e) => {
+                eprintln!("gen: cannot create --label-dump {p}: {e}");
+                return ExitCode::FAILURE;
+            }
+        },
+        None => None,
+    };
     let stopped = std::sync::atomic::AtomicBool::new(false);
     // LAWS A12 (D927): one idiot-proof generator. STANDARD (default): the engine is the current main (behavioural check
     // below) with its own net / policy / SmallNet, TT 2^22, >= 5,000 nodes per move; the weakening flags are refused.
@@ -177,7 +221,21 @@ pub fn run_gen(args: &[String]) -> ExitCode {
         }
     }
     let games = crate::flag_u64(args, "--games").unwrap_or(500) as u32;
-    let nodes = crate::flag_u64(args, "--nodes").unwrap_or_else(|| crate::genguard::standard().nodes);
+    // WHY armD IS THE DEFAULT (DO NOT SIMPLIFY — see crate::armlabel WHY header + D1827):
+    // fixed 5k-node labels bake the D1948 late-game compression blind spot into training
+    // and cost ~5x the compute (armD mean ~2,638 nodes/label, 48.9% R1_quiet at depth 2).
+    // --unsafe-fixed-nodes N explicitly opts OUT (legacy path, never for training data).
+    let unsafe_fixed = crate::flag_u64(args, "--unsafe-fixed-nodes");
+    let explicit_nodes = crate::flag_u64(args, "--nodes");
+    let use_armd = unsafe_fixed.is_none() && explicit_nodes.is_none();
+    let nodes = unsafe_fixed.or(explicit_nodes).unwrap_or_else(|| crate::genguard::standard().nodes);
+    if use_armd {
+        eprintln!("gen: {}", crate::armlabel::WHY_ARMD);
+    } else if explicit_nodes.is_some() {
+        eprintln!("gen: WARNING: explicit --nodes selects the legacy fixed-budget labeler (deprecated); default is armD greedy-regret — silence this with --unsafe-fixed-nodes N");
+    } else {
+        eprintln!("gen: WARNING: --unsafe-fixed-nodes legacy fixed-budget labeling ENABLED (not D24; do not use for training data)");
+    }
     if exp.is_none() {
         if let Err(e) = crate::genguard::check_nodes("gen", nodes) {
             eprintln!("{e}");
@@ -259,6 +317,8 @@ pub fn run_gen(args: &[String]) -> ExitCode {
         _ => None,
     };
     let net: Option<&Nnue> = Some(owned_net.as_ref().unwrap_or_else(|| Nnue::bundled_static()));
+    // armD labels always use the bundled main net (same as move selection); --network is an experiment-only override.
+    let nn: &Nnue = net.expect("ti gen requires a net");
 
     let book: Option<Vec<String>> = match crate::flag_str(args, "--book") {
         Some(p) => match std::fs::read_to_string(&p) {
@@ -305,6 +365,8 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     id["tt_bits"] = serde_json::json!(tt_bits);
     id["network"] = serde_json::json!(crate::flag_str(args, "--network").filter(|_| exp.is_some()).unwrap_or_else(|| "bundled".into()));
     id["nodes_per_move"] = serde_json::json!(nodes);
+    id["label_policy"] = serde_json::json!(if use_armd { format!("{} (D24 default)", crate::armlabel::POLICY_ID) } else { "fixed-nodes legacy (explicit opt-in; NOT D24)".to_string() });
+    id["label_budget"] = serde_json::json!(if use_armd { "armD R1-R4 dynamic, 40k node fuse, depth cap min(10,empties+2)".to_string() } else { format!("fixed {nodes} nodes") });
     id["shard"] = serde_json::json!(shard.map(|(k, n)| format!("{k}/{n} (2-ply openings by sequence hash, D1041)")));
     id["started"] = serde_json::json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
     if let Err(e) = std::fs::write(format!("{stem}.engine.json"), serde_json::to_string_pretty(&id).unwrap_or_default()) {
@@ -361,6 +423,10 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                         let mut h = seq_root(&start);
                         let mut searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
                         searcher.set_nnue(net);
+                        // D24: dedicated label searcher (own TT, reset per position inside
+                        // label_position for bit-identical labels regardless of game history).
+                        let mut label_searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
+                        label_searcher.set_nnue(net);
                         let mut plies_bin: Vec<(u16, i16)> = Vec::new();
                         let mut best_bin: Vec<(u16, i16)> = Vec::new();
                         let mut played: Vec<Move> = Vec::new();
@@ -456,8 +522,36 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                             reserved.push((h, code));
                             h = seq_child(h, code);
                             // best-move label = the engine's own first choice and its 5k score, whether or not novelty made it
-                            // play another move (goes to the .tbst file); the .tgam holds what was played (the game line).
-                            let (tm, ts) = top.unwrap_or_else(|| (mv, safe_gen_score(&r)));
+                            // D24: best_bin carries the armD label into the .tbst; the .tgam holds what was played.
+                            // WHY armD HERE (DO NOT SIMPLIFY): best_bin must carry the armD dynamic label.
+                        let (tm, ts) = if use_armd {
+                            let lab = crate::armlabel::label_position(&mut label_searcher, nn, b.occ[0], b.occ[1], b.turn);
+                            cnt.armd_labels.fetch_add(1, Ordering::Relaxed);
+                            cnt.armd_nodes.fetch_add(lab.nodes, Ordering::Relaxed);
+                            *cnt.armd_reasons.lock().unwrap().entry(lab.reason).or_insert(0) += 1;
+                            if lab.reason.starts_with("fuse") || lab.reason == "R4_depthcap" {
+                                cnt.armd_fuse.fetch_add(1, Ordering::Relaxed);
+                            }
+                            let use_s = match lab.use_ {
+                                crate::armlabel::LabelUse::Keep => "keep",
+                                crate::armlabel::LabelUse::ProvenMate => { cnt.armd_skipped.fetch_add(1, Ordering::Relaxed); "mate:proven" }
+                                crate::armlabel::LabelUse::DropPoison => { cnt.armd_poison.fetch_add(1, Ordering::Relaxed); "drop:poison" }
+                                crate::armlabel::LabelUse::SkipTooEasy => { cnt.armd_skipped.fetch_add(1, Ordering::Relaxed); "skip:too-easy" }
+                            };
+                            if let Some(w) = &label_dump {
+                                // D24 canary join key: absolute position + full label. best_code is
+                                // lab.best's move code (0 when None) — identical to ltc's code column.
+                                let best_code = lab.best.map(titanium::ttcodec::move_code).unwrap_or(0);
+                                let _ = writeln!(w.lock().unwrap(), "{game}\t{ply}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{best_code}", b.occ[0], b.occ[1], b.turn, lab.score, lab.nodes, lab.depth, lab.reason, use_s);
+                            }
+                            let ts = match lab.use_ {
+                                crate::armlabel::LabelUse::Keep => titanium::ttcodec::enc_score(lab.score),
+                                _ => crate::gamedata::NO_SCORE,
+                            };
+                            (lab.best.unwrap_or(mv), ts)
+                        } else {
+                            top.unwrap_or_else(|| (mv, safe_gen_score(&r)))
+                        };
                             best_bin.push((titanium::ttcodec::move_code(tm), ts));
                             plies_bin.push((titanium::ttcodec::move_code(mv) | ((r.depth as u16).min(63) << 10), safe_gen_score(&r)));
                             played.push(mv);
@@ -547,6 +641,13 @@ pub fn run_gen(args: &[String]) -> ExitCode {
         eprintln!("gen: STOPPED CLEANLY by {stop_file}: no new games started, every game in flight finished and written");
     }
     eprintln!("gen: done {} games -> {stem}.tgam + {stem}.tbst in {:.0}s on {threads} thread(s)", done.load(Ordering::Relaxed), t0.elapsed().as_secs_f64());
+    if use_armd {
+        let n = g(&cnt.armd_labels).max(1);
+        let mut reasons: Vec<(String, u64)> = cnt.armd_reasons.lock().unwrap().iter().map(|(k, v)| (k.to_string(), *v)).collect();
+        reasons.sort_by(|a, b| b.1.cmp(&a.1));
+        let rs: Vec<String> = reasons.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        eprintln!("gen: armD labels {} (mean {:.0} nodes/ply, poison-dropped {}, too-easy-skipped {}) | reasons: {}", n, g(&cnt.armd_nodes) as f64 / n as f64, g(&cnt.armd_poison), g(&cnt.armd_skipped), rs.join(" "));
+    }
     ExitCode::SUCCESS
 }
 
