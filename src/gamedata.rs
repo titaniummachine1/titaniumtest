@@ -3613,8 +3613,8 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
         // labels -> one score per position key; mate scores (the |cp| >= 98000 proof sentinel) are never labels
         let txt = fs::read_to_string(&labels).map_err(|e| format!("{labels}: {e}"))?;
         let mut map: HashMap<u64, i32> = HashMap::new();
-        let (mut n_lines, mut n_mate, mut n_dup, mut n_bad, mut n_stc_tag, mut n_nodes_samp, mut n_stc_nodes) =
-            (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        let (mut n_lines, mut n_mate, mut n_dup, mut n_bad, mut n_stc_tag, mut n_nodes_samp, mut n_stc_nodes, mut n_armd) =
+            (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
         for line in txt.lines().skip(1).take(limit.min(usize::MAX as u64) as usize) {
             n_lines += 1;
             let c: Vec<&str> = line.split('\t').collect();
@@ -3622,10 +3622,18 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
                 n_bad += 1;
                 continue;
             }
+            // D24: armD rows carry tier ARMD (root-only dynamic labels, usually sub-100k nodes
+            // by design). They are LTC-grade, never STC — exempt them from the sub-100k STC
+            // heuristic below, which exists to catch accidental STC/legacy-fixed mixes.
+            let tier: &str = if c.len() >= 13 { c[12] } else if c.len() >= 10 { c[9] } else { "" };
+            let is_armd = tier.eq_ignore_ascii_case("ARMD");
+            if is_armd {
+                n_armd += 1;
+            }
             if (c.len() >= 13 && c[12].eq_ignore_ascii_case("STC")) || (c.len() >= 10 && c[9].eq_ignore_ascii_case("STC")) {
                 n_stc_tag += 1;
             }
-            if c.len() >= 9 && n_nodes_samp < 5000 {
+            if !is_armd && c.len() >= 9 && n_nodes_samp < 5000 {
                 if let Ok(nd) = c[8].trim().parse::<u64>() {
                     if nd > 0 {
                         n_nodes_samp += 1;
@@ -3764,7 +3772,7 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
         }
         let mean = if relabelled == 0 { 0.0 } else { dsum / relabelled as f64 };
         let s = format!(
-            "labels {labels}: {n_lines} lines ({n_mate} mate |score|>=98000 skipped, {n_dup} duplicate, {n_bad} unparsable) -> {} usable positions\n\
+            "labels {labels}: {n_lines} lines ({n_mate} mate |score|>=98000 skipped, {n_dup} duplicate, {n_bad} unparsable, {n_armd} ARMD-tier) -> {} usable positions\n\
              tail {}: {ntail} rows; usable label positions in the tail {tail_hits} (guard: must be 0)\n\
              base {path} [fnv {ha:016X}] {rows} rows ({la} B); matched {matched}: relabelled {relabelled}, already LTC {unchanged}, \
              skipped proof_kind!=0 {skipped_pk}, skipped |cp|>=98000 {skipped_cp}; |cp_new-cp_old| mean {mean:.1}, >=500 cp {dbig}\n\
@@ -4467,6 +4475,7 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
             stc_cp: f32,
             cp5k: f32,
             disagree: f32,
+            wdl: f32,
         }
         let mut pooled: Vec<Agg> = Vec::with_capacity(raw.len());
         let mut i = 0;
@@ -4518,6 +4527,7 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
                 stc_cp: best_cp,
                 cp5k: best_cp5k,
                 disagree: dis,
+                wdl: 0.0,
             });
             i = j;
         }
@@ -4525,6 +4535,19 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
 
         if disagree_mode == "static" {
             let t_st = std::time::Instant::now();
+            // D1994 WDL-gap sort key: max(|P180(static)-P180(old)|) over the row's
+            // STC/cp5k anchors at the frozen k=180 armD scale. Raw cp gaps misroute
+            // the queue (+1800-vs-+900 saturated blowouts outrank +150-vs--150 sign
+            // flips); WDL puts poison and real disagreement first.
+            let wdl_gap = |st: f32, old1: f32, old2: f32, has_old2: bool| -> f32 {
+                let sig = |x: f32| 1.0 / (1.0 + (-x / 180.0).exp());
+                let ps = sig(st);
+                let mut g = (ps - sig(old1)).abs();
+                if has_old2 {
+                    g = g.max((ps - sig(old2)).abs());
+                }
+                g
+            };
             let nn = titanium::nnue::Nnue::bundled_static();
             let next_idx = std::sync::atomic::AtomicUsize::new(0);
             let n_all = pooled.len();
@@ -4549,6 +4572,7 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
                                 let d1 = (st - a.stc_cp).abs();
                                 let d2 = if a.cp5k != 0.0 { (st - a.cp5k).abs() } else { 0.0 };
                                 a.disagree = d1.max(d2);
+                                a.wdl = wdl_gap(st, a.stc_cp, a.cp5k, a.cp5k != 0.0);
                             }
                         }
                     });
@@ -4565,10 +4589,20 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
         }
         let n_d4 = pooled.len();
         let cmp_q = |a: &Agg, b: &Agg| {
+            // D1994: WDL gap first (poison + real disagreement), raw cp gap breaks
+            // WDL ties, tier last. In --disagree outcome mode wdl is 0 for all rows
+            // so the order is unchanged from the legacy raw-gap sort.
             if tier_first {
-                a.tier.cmp(&b.tier).then_with(|| b.disagree.total_cmp(&a.disagree))
+                a.tier.cmp(&b.tier).then_with(|| {
+                    b.wdl
+                        .total_cmp(&a.wdl)
+                        .then_with(|| b.disagree.total_cmp(&a.disagree))
+                })
             } else {
-                b.disagree.total_cmp(&a.disagree).then_with(|| a.tier.cmp(&b.tier))
+                b.wdl
+                    .total_cmp(&a.wdl)
+                    .then_with(|| b.disagree.total_cmp(&a.disagree))
+                    .then_with(|| a.tier.cmp(&b.tier))
             }
         };
         let take = limit.min(n_d4);
@@ -4586,9 +4620,9 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
         let tmp = format!("{out}.tmp");
         {
             let mut w = BufWriter::with_capacity(1 << 22, File::create(&tmp).map_err(|e| format!("{tmp}: {e}"))?);
-            writeln!(w, "o0_hex\to1_hex\tturn\tply\ttier\tdisagree_cp").map_err(|e| e.to_string())?;
+            writeln!(w, "o0_hex\to1_hex\tturn\tply\ttier\tdisagree_cp\twdl_gap").map_err(|e| e.to_string())?;
             for a in &pooled {
-                writeln!(w, "{:016x}\t{:016x}\t0\t{}\t{}\t{:.1}", a.cm, a.co, a.ply, a.tier, a.disagree)
+                writeln!(w, "{:016x}\t{:016x}\t0\t{}\t{}\t{:.1}\t{:.4}", a.cm, a.co, a.ply, a.tier, a.disagree, a.wdl)
                     .map_err(|e| e.to_string())?;
             }
             w.flush().map_err(|e| e.to_string())?;

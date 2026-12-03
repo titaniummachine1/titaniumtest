@@ -1,5 +1,10 @@
 //! D1618 LTC labelling: Titanium at a fixed time per position, stored as a SEPARATE label (never mixed into cp).
 //!
+//! WHY armD IS THE DEFAULT (DO NOT SIMPLIFY — see crate::armlabel + D1827):
+//! fixed-budget labels bake the D1944 late-game compression blind spot into training.
+//! `ti ltc` defaults to the shared armD greedy-regret label_position (identical code path
+//! as `ti gen`); the legacy serve-based path is kept ONLY for explicit opt-outs below.
+//!
 //! The prover (zataxx-bz) answers a different question: "is this position a forced win, and in how many plies".
 //! Titanium cannot match it for proving (74% of its proofs at 1 s, and none of the ones zataxx misses), but a
 //! 1-second Titanium search is ~700k nodes - 45x deeper than the 5k/15k labels the dataset carries - so for the
@@ -14,7 +19,7 @@
 use std::collections::HashSet;
 use std::io::{BufRead, Write};
 use std::process::Command;
-use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::Mutex;
 use titanium::search::MATE;
 use titanium::ttcodec::move_code;
@@ -294,12 +299,49 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     let out = f("--out").ok_or("ltc --targets needs --out STEM")?;
     let pv_out = f("--pv-out");
     let proof_out = f("--proof-out");
-    let tail = f("--tail").ok_or("ltc --targets needs --tail T.tdat (the held-out guard)")?;
+    // Phase 0: --tail is optional (None = no held-out guard; previously this needed
+    // a dummy empty file). Val-tail protection still applies whenever --tail is given.
+    let tail = f("--tail");
+    // Phase 0 legacy-TSV acknowledgment: current queue/root TSVs carry no #ti-schema
+    // header, so parsing stays lenient (column positions as documented). Pass
+    // --legacy-schema to silence this note; a strict header check arrives with Phase 1.
+    let legacy_schema = args.iter().any(|x| x == "--legacy-schema");
+    if !legacy_schema {
+        eprintln!("ltc: note: no #ti-schema header validation yet; parsing legacy column layout (pass --legacy-schema to silence)");
+    }
+    // Phase 0 preflight: fail fast on missing inputs / missing out ancestor dir
+    // before the multi-GB parse, instead of dying after minutes of startup work.
+    // Preflight is zero-write: the out dir itself is created here, on the real
+    // execution path, only after preflight passes.
+    if let Err(e) = titanium_hub::ticore::preflight_check(&[std::path::Path::new(&targets)], std::path::Path::new(&out)) {
+        return Err(e);
+    }
+    if let Some(parent) = std::path::Path::new(&out).parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("ltc: cannot create out dir {}: {e}", parent.display()))?;
+        }
+    }
     let ti = f("--ti").unwrap_or_else(|| {
         "C:/gitProjects/mainpromo-ataxx/target/x86_64-pc-windows-gnu/release/titanium-cli.exe".into()
     });
     let ms = n("--ms", 1000).max(20);
     let nodes_lim = f("--nodes").and_then(|v| v.parse::<u64>().ok()).filter(|&x| x > 0);
+    let unsafe_fixed = f("--unsafe-fixed-nodes").and_then(|v| v.parse::<u64>().ok()).filter(|&x| x > 0);
+    // WHY armD IS THE DEFAULT (DO NOT SIMPLIFY): same shared entry point as ti gen.
+    // Legacy serve-based labeling runs ONLY on explicit opt-out: --unsafe-fixed-nodes N,
+    // or an explicit --ms / --nodes / --tier / --pv-out (proof hunts and PV-subtree
+    // extraction keep their exact legacy behavior).
+    let use_armd = unsafe_fixed.is_none()
+        && f("--ms").is_none()
+        && nodes_lim.is_none()
+        && f("--tier").is_none()
+        && pv_out.is_none();
+    if use_armd {
+        eprintln!("ltc: {}", crate::armlabel::WHY_ARMD);
+        eprintln!("ltc: label policy = armD greedy-regret (D24 default, shared with ti gen); to use the legacy serve path pass --unsafe-fixed-nodes N (or explicit --ms/--nodes/--tier/--pv-out)");
+    } else {
+        eprintln!("ltc: legacy serve-based labeling (explicit opt-out, NOT D24; never mix into armD datasets)");
+    }
     let stc_only = match f("--tier").as_deref() {
         Some("stc") | Some("STC") => true,
         Some("ltc") | Some("LTC") => false,
@@ -325,20 +367,26 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         }
         None => HashSet::new(),
     };
-    let tailp = if tail.ends_with(".tdat") { tail.clone() } else { format!("{tail}.tdat") };
-    let tb = std::fs::read(&tailp).map_err(|e| format!("{tailp}: {e}"))?;
-    if tb.len() % 48 != 0 {
-        return Err(format!("{tailp}: size {} is not a multiple of 48", tb.len()));
-    }
-    let mut tailset: HashSet<u64> = HashSet::with_capacity(tb.len() / 48);
-    let mut taild4: HashSet<u64> = HashSet::with_capacity(tb.len() / 48);
-    for c in tb.chunks_exact(48) {
-        let o0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
-        let o1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
-        let stm = c[40];
-        let (me, opp) = if stm == 0 { (o0, o1) } else { (o1, o0) };
-        tailset.insert(crate::gamedata::pos_key(me, opp, 0));
-        taild4.insert(crate::gamedata::d4_key(o0, o1, stm));
+    let mut tailset: HashSet<u64> = HashSet::new();
+    let mut taild4: HashSet<u64> = HashSet::new();
+    let mut tail_desc = "none".to_string();
+    if let Some(tail) = tail.as_deref() {
+        let tailp = if tail.ends_with(".tdat") { tail.to_string() } else { format!("{tail}.tdat") };
+        tail_desc = tailp.clone();
+        let tb = std::fs::read(&tailp).map_err(|e| format!("{tailp}: {e}"))?;
+        if tb.len() % 48 != 0 {
+            return Err(format!("{tailp}: size {} is not a multiple of 48", tb.len()));
+        }
+        tailset = HashSet::with_capacity(tb.len() / 48);
+        taild4 = HashSet::with_capacity(tb.len() / 48);
+        for c in tb.chunks_exact(48) {
+            let o0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+            let o1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+            let stm = c[40];
+            let (me, opp) = if stm == 0 { (o0, o1) } else { (o1, o0) };
+            tailset.insert(crate::gamedata::pos_key(me, opp, 0));
+            taild4.insert(crate::gamedata::d4_key(o0, o1, stm));
+        }
     }
     let txt = std::fs::read_to_string(&targets).map_err(|e| format!("{targets}: {e}"))?;
     let mut list: Vec<(u64, u64, u8, u32)> = Vec::new(); // occ0, occ1, turn, ply
@@ -398,7 +446,7 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         .count();
     if hits > 0 {
         return Err(format!(
-            "{hits} of {} target positions are in the held-out tail {tailp}; refusing (nothing written)",
+            "{hits} of {} target positions are in the held-out tail {tail_desc}; refusing (nothing written)",
             list.len()
         ));
     }
@@ -406,12 +454,14 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         Some(n) => format!("{n} nodes [tier={root_tier}]"),
         None => format!("{ms} ms [tier={root_tier}]"),
     };
+    let tail_msg = if tail.is_some() { "0 in the tail" } else { "no tail" };
     eprintln!(
-        "ltc: {} drop targets ({} read, {} duplicate, {} excluded as already labelled, 0 in the tail) | {budget_desc} | {threads} threads -> {out}.tsv",
+        "ltc: {} drop targets ({} read, {} duplicate, {} excluded as already labelled, {}) | {budget_desc} | {threads} threads -> {out}.tsv",
         list.len(),
         lines,
         dup,
-        skipped_excl
+        skipped_excl,
+        tail_msg
     );
     let stop_dir = std::path::Path::new(&out).parent().filter(|p| !p.as_os_str().is_empty());
     let stopped = std::sync::atomic::AtomicBool::new(false);
@@ -423,10 +473,19 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     let n_ltc = AtomicUsize::new(0);
     let n_ltc2 = AtomicUsize::new(0);
     let n_stc = AtomicUsize::new(0);
+    // armD path counters (D24): too-easy skips have no legacy bucket; node sum + reason
+    // histogram prove the shared entry point behaves identically to ti gen.
+    let n_skip = AtomicUsize::new(0);
+    let n_armd_nodes = AtomicU64::new(0);
+    let armd_reasons: Mutex<std::collections::HashMap<String, u64>> = Mutex::new(std::collections::HashMap::new());
     let errs: Mutex<Vec<String>> = Mutex::new(Vec::new());
     let last_flush = Mutex::new(std::time::Instant::now());
     // D1700: incremental outputs — a crash or kill loses at most ~500 targets, never a multi-hour run
     const ROOT_HEADER: &[u8] = b"game\tply\tocc0\tocc1\tturn\tstones\tscore\tdepth\tnodes\tms\tmove\tcode\ttier\n";
+    // D24: armD root rows carry the label reason + keep decision + the discarded
+    // post-spike point (D1948 probe hook, "-" unless an R3 rollback fired). Appended
+    // AFTER tier so ti data ltc-merge, which indexes cols 2,3,6,8,12 from the left, reads them unchanged.
+    const ARM_ROOT_HEADER: &[u8] = b"game\tply\tocc0\tocc1\tturn\tstones\tscore\tdepth\tnodes\tms\tmove\tcode\ttier\treason\tdecision\trolled_from\n";
     const PV_HEADER: &[u8] = b"root\troot_ply\tply\tocc0\tocc1\tturn\tstones\tscore\trem_depth\ttag\troot_depth\tmove\n";
     let root_path = format!("{out}.tsv");
     let open = |p: &str| -> Result<std::fs::File, String> {
@@ -439,7 +498,21 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     };
     let root_out = Mutex::new(std::io::BufWriter::new(open(&root_path)?));
     if !resume {
-        root_out.lock().unwrap().write_all(ROOT_HEADER).map_err(|e| e.to_string())?;
+        // armD and legacy rows have different widths (armD appends reason+decision);
+        // the path is fixed by flags so a resume always extends the same schema.
+        root_out.lock().unwrap().write_all(if use_armd { ARM_ROOT_HEADER } else { ROOT_HEADER }).map_err(|e| e.to_string())?;
+    } else {
+        // H3 guard (D24): never append 15-col armD rows onto a 13-col legacy file or
+        // vice versa — a mixed file silently breaks ltc-merge column indexing and the
+        // canary join. The schema is fixed by flags, so any mismatch is a hard abort.
+        if let Ok(txt) = std::fs::read_to_string(&root_path) {
+            if let Some(first) = txt.lines().next().filter(|l| !l.is_empty()) {
+                let file_is_armd = first.split('\t').count() >= 15;
+                if file_is_armd != use_armd {
+                    return Err(format!("ltc: --out {root_path} holds {} rows but this run labels with {} (refusing to mix 13-col legacy and 15-col armD schemas in one file; resume with matching flags or use a fresh --out)", if file_is_armd { "armD 15-col" } else { "legacy 13-col" }, if use_armd { "armD" } else { "legacy" }));
+                }
+            }
+        }
     }
     let pv_writer: Option<Mutex<std::io::BufWriter<std::fs::File>>> = match &pv_out {
         Some(po) => {
@@ -519,16 +592,32 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         }
     };
     let t0 = std::time::Instant::now();
+    let nn: &'static titanium::nnue::Nnue = titanium::nnue::Nnue::bundled_static();
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {
-                let mut u = match Uai::spawn(&ti) {
-                    Ok(u) => u,
-                    Err(e) => {
-                        errs.lock().unwrap().push(e);
-                        return;
-                    }
+                // WHY a dedicated in-process searcher (DO NOT SIMPLIFY): armD labels must come
+                // from the SAME code path as ti gen — an external serve binary cannot guarantee
+                // bit-identical iteration boundaries (D24 canary requirement).
+                let mut label_se = if use_armd {
+                    let mut se = titanium::search::Searcher::with_tt_bits_unconfigured(crate::genguard::standard().tt_bits);
+                    se.set_nnue(Some(nn));
+                    Some(se)
+                } else {
+                    None
                 };
+                let mut u: Option<Uai> = None;
+                if !use_armd {
+                    match Uai::spawn(&ti) {
+                        Ok(x) => {
+                            u = Some(x);
+                        }
+                        Err(e) => {
+                            errs.lock().unwrap().push(e);
+                            return;
+                        }
+                    }
+                }
                 loop {
                     if crate::stopctl::requested(stop_dir).is_some() {
                         stopped.store(true, Relaxed);
@@ -539,9 +628,95 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                     let tk = crate::gamedata::pos_key(o0, o1, 0);
                     let me = if turn == 0 { o0 } else { o1 };
                     let opp = if turn == 0 { o1 } else { o0 };
+                    if use_armd {
+                        // WHY this branch (DO NOT SIMPLIFY — D24 canary requirement): the SAME
+                        // shared label_position entry point as ti gen, in-process on a warm TT.
+                        // Input contract: TSV o0/o1 are mover-relative (me,opp) — the legacy
+                        // convention — while label_position takes ABSOLUTE (black,white) colors,
+                        // so convert (no-op for turn==0; color-correct for turn==1, where the
+                        // legacy serve path searched the color-swapped isomorphic position).
+                        // Identical (absolute,turn) triples in gen and ltc give bit-identical
+                        // labels; the canary (fixed batch, per-side breakdown) proves it.
+                        // armD labels are ROOT-ONLY: no pv.tsv rows on this path (PV harvesting
+                        // stays with the proof pipeline and its own searcher). Proof mates go
+                        // to the .tiproof rec in the same 48B layout as legacy; poison and
+                        // too-easy rows are certified in done.keys but never trained on.
+                        use crate::armlabel::LabelUse;
+                        let (abs0, abs1) = if turn == 0 { (o0, o1) } else { (o1, o0) };
+                        let se = label_se.as_mut().expect("armD searcher");
+                        let lt0 = std::time::Instant::now();
+                        let lab = crate::armlabel::label_position(se, nn, abs0, abs1, turn);
+                        let ms_taken = lt0.elapsed().as_millis() as u64;
+                        n_armd_nodes.fetch_add(lab.nodes, Relaxed);
+                        *armd_reasons.lock().unwrap().entry(lab.reason.to_string()).or_insert(0) += 1;
+                        let certify = |errs: &Mutex<Vec<String>>, done_out: &Mutex<std::io::BufWriter<std::fs::File>>, tk: u64, done: &AtomicUsize| {
+                            if let Err(e) = done_out.lock().unwrap().write_all(format!("{tk:016x}\n").as_bytes()) {
+                                errs.lock().unwrap().push(format!("done write: {e}"));
+                            }
+                            let d = done.fetch_add(1, Relaxed) + 1;
+                            maybe_flush(d);
+                        };
+                        match lab.use_ {
+                            LabelUse::ProvenMate => {
+                                let mut rec = [0u8; 48];
+                                rec[0..8].copy_from_slice(&me.to_le_bytes());
+                                rec[8..16].copy_from_slice(&opp.to_le_bytes());
+                                rec[16..20].copy_from_slice(&(if lab.score > 0 { 1.0f32 } else { 0.0f32 }).to_le_bytes());
+                                rec[20..24].copy_from_slice(&(lab.score as f32).to_le_bytes());
+                                rec[24..28].copy_from_slice(&1.0f32.to_le_bytes());
+                                rec[40] = turn;
+                                rec[42] = 6;
+                                rec[43] = 6;
+                                if let Some(w) = &proof_writer {
+                                    if let Err(e) = w.lock().unwrap().write_all(&rec) {
+                                        errs.lock().unwrap().push(format!("proof write: {e}"));
+                                    }
+                                }
+                                n_mate.fetch_add(1, Relaxed);
+                                certify(&errs, &done_out, tk, &done);
+                                continue;
+                            }
+                            LabelUse::DropPoison => {
+                                n_unconf.fetch_add(1, Relaxed);
+                                certify(&errs, &done_out, tk, &done);
+                                continue;
+                            }
+                            LabelUse::SkipTooEasy => {
+                                n_skip.fetch_add(1, Relaxed);
+                                certify(&errs, &done_out, tk, &done);
+                                continue;
+                            }
+                            LabelUse::Keep => {}
+                        }
+                        n_cp.fetch_add(1, Relaxed);
+                        let (mv_s, code) = match lab.best {
+                            Some(m) => (uai(m), move_code(m)),
+                            None => ("0000".to_string(), 0),
+                        };
+                        let stones = (o0 | o1).count_ones();
+                        let rf = lab.rolled_from.map(|(rd, rs)| format!("d{rd}:{rs}")).unwrap_or_else(|| "-".to_string());
+                        {
+                            let line = format!(
+                                "{i}\t{ply}\t{o0:016x}\t{o1:016x}\t{turn}\t{stones}\t{}\t{}\t{}\t{ms_taken}\t{mv_s}\t{code}\tARMD\t{}\tkeep\t{rf}\n",
+                                lab.score, lab.depth, lab.nodes, lab.reason
+                            );
+                            if let Err(e) = root_out.lock().unwrap().write_all(line.as_bytes()) {
+                                errs.lock().unwrap().push(format!("root write: {e}"));
+                            }
+                        }
+                        if let Err(e) = done_out.lock().unwrap().write_all(format!("{tk:016x}\n").as_bytes()) {
+                            errs.lock().unwrap().push(format!("done write: {e}"));
+                        }
+                        let d = done.fetch_add(1, Relaxed) + 1;
+                        if d % print_step == 0 {
+                            eprintln!("ltc: {d}/{} targets, {:.0}s", list.len(), t0.elapsed().as_secs_f64());
+                        }
+                        maybe_flush(d);
+                        continue;
+                    }
                     let b = Board::from_occ(me, opp, 0, turn);
                     let fen = b.to_ataxx_fen();
-                    let (infos, best, ms_taken) = match u.search(&fen, ms, nodes_lim) {
+                    let (infos, best, ms_taken) = match u.as_mut().expect("serve handle").search(&fen, ms, nodes_lim) {
                         Ok(x) => x,
                         Err(e) => {
                             errs.lock().unwrap().push(format!("target {i}: {e}"));
@@ -672,7 +847,9 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                     }
                     maybe_flush(d);
                 }
-                u.quit();
+                if let Some(x) = u {
+                    x.quit();
+                }
             });
         }
     });
@@ -699,6 +876,21 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         n_stc.load(Relaxed),
         errs.len()
     );
+    if use_armd {
+        // D24 canary numbers: reason mix (compare vs the ~48.9% R1 reference) + throughput.
+        let total = (n_cp.load(Relaxed) + n_mate.load(Relaxed) + n_unconf.load(Relaxed) + n_skip.load(Relaxed)).max(1) as f64;
+        let mut rs: Vec<(String, u64)> = armd_reasons.into_inner().unwrap().into_iter().collect();
+        rs.sort_by(|a, b| b.1.cmp(&a.1));
+        eprintln!(
+            "ltc armD: {} kept, {} proven mates, {} poison-dropped, {} too-easy-skipped | mean {:.0} nodes/label | reasons: {}",
+            n_cp.load(Relaxed),
+            n_mate.load(Relaxed),
+            n_unconf.load(Relaxed),
+            n_skip.load(Relaxed),
+            n_armd_nodes.load(Relaxed) as f64 / total,
+            rs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
+        );
+    }
     if !errs.is_empty() {
         return Err(format!(
             "ltc: {} errors: {}",

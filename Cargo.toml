@@ -10,6 +10,9 @@ name = "ti"
 path = "src/main.rs"
 
 [dependencies]
+# Phase 0 (D2005): clap v4 derive for the typed CLI dispatch (enum Command +
+# trailing passthrough args; --help intercepted globally, unknown flags exit 2).
+clap = { version = "4", features = ["derive"] }
 # Published engine, pinned to the CURRENT champion (origin/main 0120fd12, D929). LAWS A12: bump this rev in the same turn as
 # every promotion; `ti gen` / `ti relabel` refuse to run when the linked engine differs from main anyway. Local work uses
 # the gitignored .cargo/config.toml with

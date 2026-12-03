@@ -13,6 +13,7 @@
 
 mod book;
 mod data;
+mod armlabel; // D24/D1827: shared armD greedy-regret labeling (gen + ltc use the same entry point; see armlabel.rs WHY header before touching)
 mod export;
 mod layout;
 mod leak;
@@ -26,6 +27,9 @@ mod gpu;
 mod gpumuon;
 #[cfg(feature = "gpu")]
 mod gpusf;
+#[cfg(feature = "gpu")]
+mod gpu_tsn4;
+mod tsn4;
 mod trainer;
 mod targets;
 mod gate;
@@ -68,80 +72,321 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use titanium::nnue::Nnue;
 use titanium::{Board, Move, SearchLimits, Searcher};
+use clap::{CommandFactory, Parser, Subcommand};
 
 const RELABEL_CHUNK_SIZE: usize = 5000;
 const LEASE_TTL_SECS: u64 = 300;
 
+/// Typed CLI skin (D2005 Phase 0): one `enum TiCommand` is the single source of
+/// truth for dispatch, `--help` text, and (later) the MCP tool surface.
+/// Every subcommand takes trailing passthrough args parsed by its own
+/// `run_*` entry point (zero behavior change in Phase 0). `--help`/`-h` is
+/// intercepted per-subcommand BEFORE dispatch, so help can never launch work.
+#[derive(Parser)]
+#[command(name = "ti", version, about = "Titanium hub: gates, labels, training data")]
+struct Cli {
+    #[command(subcommand)]
+    command: Option<TiCommand>,
+}
+
+#[derive(Subcommand)]
+enum TiCommand {
+    /// Build clean commits into _gate/exes/ and run a recorded SPRT against main
+    #[command(name = "sprt")]
+    Sprt {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Multi-threaded SPSA search tuner
+    #[command(name = "spsa")]
+    Spsa {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Build clean commits into _gate/exes/ and run a recorded SPRT against main
+    #[command(name = "gate")]
+    Gate {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Show recorded gate history from docs/GATES.jsonl
+    #[command(name = "log")]
+    Log {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Verify that a commit or net has a passing gate record against current main
+    #[command(name = "merge-check")]
+    MergeCheck {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Dataset tools: pack, merge, proofs, queue-relabel, split-targets, stats
+    #[command(name = "data")]
+    Data {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Bullet-style native Rust sparse-feature NNUE trainer
+    #[command(name = "train")]
+    Train {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Zero-overhead persistent multi-threaded local relabeler
+    #[command(name = "relabel")]
+    Relabel {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Policy head tools
+    #[command(name = "policy")]
+    Policy {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Factored policy (policy2) tools
+    #[command(name = "policy2")]
+    Policy2 {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Move-ordering fit tools
+    #[command(name = "ordfit")]
+    Ordfit {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Botzone-exact proof lines (Zataxx with the whole game history)
+    #[command(name = "proof-lines")]
+    ProofLines {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Proof-hunt auto-switch guard (writes STOP_ALL on a falling prove rate)
+    #[command(name = "hunt-guard")]
+    HuntGuard {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Read-only key join of label slices against a packed dataset
+    #[command(name = "keyjoin")]
+    Keyjoin {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Titanium LTC proof + label harvester
+    #[command(name = "ltc")]
+    Ltc {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Policy2 reinforcement-learning tools
+    #[command(name = "policy-rl")]
+    PolicyRl {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Build + verify + upload the Botzone package
+    #[command(name = "botzone-upload")]
+    BotzoneUpload {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Fetch and analyse Botzone matches (per-move engine telemetry)
+    #[command(name = "botzone")]
+    Botzone {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Turning-point and blunder analysis on <log>.games.jsonl
+    #[command(name = "analyze")]
+    Analyze {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Self-play game + armD label generator (STANDARD main-engine data)
+    #[command(name = "gen")]
+    Gen {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Record main-engine behaviour fingerprint for gen identity checks
+    #[command(name = "gen-fingerprint")]
+    GenFingerprint {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Sequence-DAG store operations
+    #[command(name = "dag")]
+    Dag {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Per-move evaluation and phase breakdown on <log>.games.jsonl
+    #[command(name = "insight")]
+    Insight {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Per-book-line decisiveness census and pruning
+    #[command(name = "bookprune")]
+    Bookprune {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Position pool tools
+    #[command(name = "pool")]
+    Pool {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Position harvest tools
+    #[command(name = "harvest")]
+    Harvest {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Start the HTTP job coordinator + live web dashboard (:8080)
+    #[command(name = "coordinator")]
+    Coordinator {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+    /// Connect to a coordinator and execute SPRT / relabel jobs
+    #[command(name = "worker")]
+    Worker {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+}
+
+/// Guard: `--help`/`-h` anywhere in a subcommand's trailing args prints that
+/// subcommand's help and exits 0 — help can never launch work (D2005).
+macro_rules! arm {
+    ($a:expr, $name:literal, $call:expr) => {{
+        if $a.iter().any(|x| x == "--help" || x == "-h") {
+            return variant_help($name);
+        }
+        $call
+    }};
+}
+
+/// Print the clap-generated help for one subcommand (name + doc + usage).
+fn variant_help(name: &str) -> ExitCode {
+    let mut cmd = Cli::command();
+    if let Some(sub) = cmd.find_subcommand(name) {
+        let mut sub = sub.clone();
+        let _ = sub.write_help(&mut std::io::stdout());
+        println!();
+    }
+    ExitCode::SUCCESS
+}
+
+/// D1041 helper, verbatim from the old inline `gen-fingerprint` match arm.
+fn run_gen_fingerprint(args: &[String]) -> ExitCode {
+    match flag_str(args, "--out") {
+        // D1041: record main's behaviour (after the full identity check) for ti gen --main-fingerprint on a box
+        Some(p) => match genguard::write_fingerprint(&p) {
+            Ok(()) => {
+                println!("gen-fingerprint: wrote {p}");
+                ExitCode::SUCCESS
+            }
+            Err(e) => {
+                eprintln!("{e}");
+                ExitCode::FAILURE
+            }
+        },
+        None => {
+            eprintln!("usage: ti gen-fingerprint --out FILE");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let sub = args.first().map(String::as_str).unwrap_or("help");
-    match sub {
-        "sprt" => run_sprt_cli(&args[1..]),
-        "spsa" => spsa::run_spsa(&args[1..]),
-        "gate" => gate::run_gate(&args[1..]),
-        "log" => gate::run_log(&args[1..]),
-        "merge-check" => gate::run_merge_check(&args[1..]),
-        "data" => data::run_data(&args[1..]),
-        "train" => run_train_subcmd(&args[1..]),
-        "relabel" => run_relabel_local(&args[1..]),
-        "policy" => policy::run_policy(&args[1..]),
-        "policy2" => policy2::run(&args[1..]),
-        "ordfit" => ordfit::run(&args[1..]),
-        "proof-lines" => proofline::run(&args[1..]),
-        "hunt-guard" => match huntguard::run(&args[1..]) {
+    // Phase 0 (D2005): clap validates shape FIRST (unknown subcommand -> exit 2;
+    // per-subcommand --help is intercepted by arm!() and never launches work).
+    let cli = Cli::parse();
+    let Some(cmd) = cli.command else {
+        print_help();
+        return ExitCode::SUCCESS;
+    };
+    match cmd {
+        TiCommand::Sprt { args } => arm!(&args, "sprt", run_sprt_cli(&args)),
+        TiCommand::Spsa { args } => arm!(&args, "spsa", spsa::run_spsa(&args)),
+        TiCommand::Gate { args } => arm!(&args, "gate", gate::run_gate(&args)),
+        TiCommand::Log { args } => arm!(&args, "log", gate::run_log(&args)),
+        TiCommand::MergeCheck { args } => arm!(&args, "merge-check", gate::run_merge_check(&args)),
+        TiCommand::Data { args } => arm!(&args, "data", data::run_data(&args)),
+        TiCommand::Train { args } => arm!(&args, "train", run_train_subcmd(&args)),
+        TiCommand::Relabel { args } => arm!(&args, "relabel", run_relabel_local(&args)),
+        TiCommand::Policy { args } => arm!(&args, "policy", policy::run_policy(&args)),
+        TiCommand::Policy2 { args } => arm!(&args, "policy2", policy2::run(&args)),
+        TiCommand::Ordfit { args } => arm!(&args, "ordfit", ordfit::run(&args)),
+        TiCommand::ProofLines { args } => arm!(&args, "proof-lines", proofline::run(&args)),
+        TiCommand::HuntGuard { args } => arm!(&args, "hunt-guard", match huntguard::run(&args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("hunt-guard: {e}");
                 ExitCode::FAILURE
             }
-        },
-        "keyjoin" => match keyjoin::run(&args[1..]) {
+        }),
+        TiCommand::Keyjoin { args } => arm!(&args, "keyjoin", match keyjoin::run(&args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("{e}");
                 ExitCode::FAILURE
             }
-        },
-        "ltc" => match ltc::run(&args[1..]) {
+        }),
+        TiCommand::Ltc { args } => arm!(&args, "ltc", match ltc::run(&args) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 eprintln!("{e}");
                 ExitCode::FAILURE
             }
-        },
-        "policy-rl" => policy2::run_rl(&args[1..]),
-        "botzone-upload" => bzupload::run(&args[1..]),
-        "botzone" => botzone::run_botzone(&args[1..]),
-        "analyze" => games::run_analyze(&args[1..]),
-        "gen" => gen::run_gen(&args[1..]),
-        "gen-fingerprint" => match flag_str(&args[1..], "--out") {
-            // D1041: record main's behaviour (after the full identity check) for ti gen --main-fingerprint on a box
-            Some(p) => match genguard::write_fingerprint(&p) {
-                Ok(()) => {
-                    println!("gen-fingerprint: wrote {p}");
-                    ExitCode::SUCCESS
-                }
-                Err(e) => {
-                    eprintln!("{e}");
-                    ExitCode::FAILURE
-                }
-            },
-            None => {
-                eprintln!("usage: ti gen-fingerprint --out FILE");
-                ExitCode::FAILURE
-            }
-        },
-        "dag" => dag::run_dag(&args[1..]),
-        "insight" => games::run_insight(&args[1..]),
-        "bookprune" => games::run_bookprune(&args[1..]),
-        "pool" => games::run_pool(&args[1..]),
-        "harvest" => games::run_harvest(&args[1..]),
-        "coordinator" => run_coordinator(&args[1..]),
-        "worker" => run_worker(&args[1..]),
-        _ => {
-            print_help();
-            ExitCode::SUCCESS
-        }
+        }),
+        TiCommand::PolicyRl { args } => arm!(&args, "policy-rl", policy2::run_rl(&args)),
+        TiCommand::BotzoneUpload { args } => arm!(&args, "botzone-upload", bzupload::run(&args)),
+        TiCommand::Botzone { args } => arm!(&args, "botzone", botzone::run_botzone(&args)),
+        TiCommand::Analyze { args } => arm!(&args, "analyze", games::run_analyze(&args)),
+        TiCommand::Gen { args } => arm!(&args, "gen", gen::run_gen(&args)),
+        TiCommand::GenFingerprint { args } => arm!(&args, "gen-fingerprint", run_gen_fingerprint(&args)),
+        TiCommand::Dag { args } => arm!(&args, "dag", dag::run_dag(&args)),
+        TiCommand::Insight { args } => arm!(&args, "insight", games::run_insight(&args)),
+        TiCommand::Bookprune { args } => arm!(&args, "bookprune", games::run_bookprune(&args)),
+        TiCommand::Pool { args } => arm!(&args, "pool", games::run_pool(&args)),
+        TiCommand::Harvest { args } => arm!(&args, "harvest", games::run_harvest(&args)),
+        TiCommand::Coordinator { args } => arm!(&args, "coordinator", run_coordinator(&args)),
+        TiCommand::Worker { args } => arm!(&args, "worker", run_worker(&args)),
     }
 }
 
@@ -569,6 +814,7 @@ fn run_train_subcmd(args: &[String]) -> ExitCode {
         Some("remap") => return shrink::run_remap(&args[1..]),
         Some("smallnet") => return smallnet::run_smallnet(&args[1..]),
         Some("snarch") => return snarch::run_snarch(&args[1..]),
+        Some("tsn4") => return tsn4::run_cmd(&args[1..]),
         Some("modal") => return modal::run_modal(&args[1..]),
         #[cfg(feature = "gpu")]
         Some("gpu-parity") => {
