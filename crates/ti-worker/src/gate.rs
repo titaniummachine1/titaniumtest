@@ -382,8 +382,8 @@ fn bench_pair(test: &Side, base: &Side) -> (u64, u64) {
     (med(t), med(b))
 }
 
-#[allow(dead_code)]
-/// Legacy single-side bench (kept for tests of the parser path).
+#[cfg(test)]
+/// Legacy single-side bench (test-only; the recorded gate reads nps from game logs).
 fn bench_nps(side: &Side) -> u64 {
     let mut v = vec![];
     for _ in 0..3 {

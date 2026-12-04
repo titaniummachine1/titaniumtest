@@ -36,15 +36,10 @@ pub const MAPS: [[u8; 49]; MODES] = [
     square_map(4), square_map(5), square_map(6), square_map(7),
 ];
 
-pub fn transform_bb(mut bb: u64, mode: usize) -> u64 {
-    let m = &MAPS[mode];
-    let mut out = 0u64;
-    while bb != 0 {
-        let sq = bb.trailing_zeros() as usize;
-        out |= 1u64 << m[sq];
-        bb &= bb - 1;
-    }
-    out
+/// Bitboard transform under D4 mode (delegates to the shared geometry module;
+/// `MAPS` above stays as the const-table fast path for direct square indexing).
+pub fn transform_bb(bb: u64, mode: usize) -> u64 {
+    crate::geom::transform_bb(bb, mode)
 }
 
 pub fn bucket_of(empties: usize, buckets: usize) -> usize {

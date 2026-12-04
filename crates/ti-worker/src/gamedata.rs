@@ -868,7 +868,7 @@ fn proof_value(r: &Rec) -> Option<f32> {
 
 pub fn d4_canon_me_opp(occ0: u64, occ1: u64, stm: u8) -> (u64, u64) {
     let (m, o) = if stm == 0 { (occ0, occ1) } else { (occ1, occ0) };
-    (0..8).map(|k| (crate::mapper::transform_bb(m, k), crate::mapper::transform_bb(o, k))).min().unwrap()
+    (0..8).map(|k| (crate::geom::transform_bb(m, k), crate::geom::transform_bb(o, k))).min().unwrap()
 }
 
 /// D1613: 64-bit key of a position's D4 class (side to move, opponent; minimum over the 8 symmetries, as pool_key).
@@ -880,7 +880,7 @@ pub fn d4_key(occ0: u64, occ1: u64, stm: u8) -> u64 {
 /// Position key for pooling: side to move's stones, opponent's stones, minimum over the 8 board symmetries.
 fn pool_key(r: &Rec) -> (u64, u64) {
     let (m, o) = if r.stm == 0 { (r.occ0, r.occ1) } else { (r.occ1, r.occ0) };
-    (0..8).map(|k| (crate::mapper::transform_bb(m, k), crate::mapper::transform_bb(o, k))).min().unwrap()
+    (0..8).map(|k| (crate::geom::transform_bb(m, k), crate::geom::transform_bb(o, k))).min().unwrap()
 }
 
 /// `ti data proof-wdl` (D1246, user design): every non-proven row's outcome becomes `w * proof + (1 - w) * wdl` with
@@ -2230,7 +2230,7 @@ pub fn run_stitch(args: &[String]) -> ExitCode {
             let (a, b) = (rows[0], rows[1]);
             let e = 49 - (a.occ0 | a.occ1).count_ones();
             let bucket = if e < 10 { 0 } else if e < 25 { 1 } else { 2 };
-            match crate::gamedata::link_conv(&a, &b) {
+            match link_conv(&a, &b) {
                 Some(0) => {
                     counts[0] += 1;
                     empt[bucket] += 1;

@@ -15,24 +15,8 @@ use std::io::{BufRead, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Stdio};
 
-const BASE: &str = "https://www.botzone.org.cn";
-const BOT_ID: &str = "6ad7e0c3bdad901f323f6516"; // titanium_ataxx_PY6
-const BOT_NAME: &str = "titanium_ataxx_PY6";
-const GAME_ID: &str = "5809c7647f65182b044b5e3b"; // Ataxx
-
-fn flag(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
-}
-
-fn hex(d: &[u8]) -> String {
-    d.iter().map(|b| format!("{b:02x}")).collect()
-}
-
-fn urlenc(s: &str) -> String {
-    s.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect()
-}
+use ti_common::flags::{flag, hex, urlenc};
+use ti_common::ids::{BASE, BOT_ID, BOT_NAME, GAME_ID};
 
 #[cfg(windows)]
 fn read_hidden(prompt: &str) -> String {

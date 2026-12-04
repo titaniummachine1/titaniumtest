@@ -1,6 +1,6 @@
-//! `ti_common::ticore` — shared typed core for the `ti` hub (D2005 Phase 0).
-//!
-//! Phase 0 scope is deliberately narrow: deterministic primitives (`splitmix64`),
+// Shared typed core for the `ti` hub (D2005).
+//
+// Scope is deliberately narrow: deterministic primitives (`splitmix64`),
 //! a content-addressed `SemanticSpec` / `ConfigHash`, minimal `JobManifest` /
 //! `JobStatus` types, `BinaryRef` + `EngineProtocol`, and a read-only preflight
 //! check. The CLI (`main.rs`) stays the only caller today; the MCP surface

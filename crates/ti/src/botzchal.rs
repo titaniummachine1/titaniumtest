@@ -17,18 +17,8 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, ExitCode, Stdio};
 
-const BASE: &str = "https://www.botzone.org.cn";
-const OUR_BOT: &str = "6ad7e0c3bdad901f323f6516"; // titanium_ataxx_PY6
-
-fn flag(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1).cloned())
-}
-
-fn urlenc(s: &str) -> String {
-    s.bytes()
-        .map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") })
-        .collect()
-}
+use ti_common::flags::{flag, urlenc};
+use ti_common::ids::{BASE, BOT_ID};
 
 /// Removes the cookie jar when the command ends, however it ends.
 struct Jar(PathBuf);
@@ -295,7 +285,7 @@ fn go(args: &[String]) -> Result<(), String> {
         Some(v) => v.parse().map_err(|_| "--games must be a number 1..=6".to_string())?,
         None => 1,
     };
-    let bot = flag(args, "--bot").unwrap_or_else(|| OUR_BOT.into());
+    let bot = flag(args, "--bot").unwrap_or_else(|| BOT_ID.into());
     let dry = args.iter().any(|a| a == "--dry-run");
     let print_setup = args.iter().any(|a| a == "--print-setup");
     if games < 1 || games > 6 {

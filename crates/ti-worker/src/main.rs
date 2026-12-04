@@ -1,15 +1,9 @@
-//! TitaniumTest â€” Distributed & Multi-Threaded SPRT Gate + Teacher Relabeling System (Fishtest / Fishnet style).
+//! Titanium Hub â€” gates, labels, training data (single `ti-worker` binary).
 //!
-//! Subcommands:
-//!   titaniumtest sprt --candidate <CMD|self> --baseline <CMD> --book <FILE>
+//! Subcommands (full list via --help, generated from clap):
+//!   ti sprt --candidate <CMD|self> --baseline <CMD> --book <FILE>
 //!                     [--time-ms 100 | --nodes 5000] [--elo0 0.0 --elo1 5.0]
 //!                     [--max-games 200] [--threads 4] [--out FILE]
-//!
-//!   titaniumtest coordinator [--bind 0.0.0.0:8080]
-//!                            [--relabel-bin FILE --relabel-out DIR --relabel-nodes 5000]
-//!                            [--sprt-candidate CMD --sprt-baseline CMD --sprt-book FILE --sprt-time-ms 100]
-//!
-//!   titaniumtest worker --server http://127.0.0.1:8080 [--threads 4] [--worker-id NAME]
 
 mod book;
 mod data;
@@ -37,6 +31,7 @@ mod games;
 mod gamedata;
 mod dag;
 mod gen;
+mod geom;
 mod genguard;
 mod sprt;
 mod spsa;
@@ -45,7 +40,7 @@ mod policy;
 mod policy2;
 mod ordfit;
 mod proofline; // D1590-D1596: Botzone-exact proof lines (Zataxx with the whole game history, lines played out)
-mod ltc; // D1618: Titanium 1-second LTC labels for positions without a proof (separate file, cp is never touched)
+mod ltc; // D1618: Titanium LTC-tier (>=100k nodes / >=250 ms) labels for positions without a proof (separate file, cp is never touched)
 mod keyjoin; // D1694: read-only key join of label slices against a packed dataset (no writes)
 mod huntguard; // D1700: auto-switch guard for the hybrid labeler (writes STOP_ALL on a falling prove rate)
 mod smallnet;
@@ -64,7 +59,6 @@ mod stopctl;
 use std::collections::HashMap;
 use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -75,12 +69,11 @@ use titanium::{Board, Move, SearchLimits, Searcher};
 use clap::{CommandFactory, Parser, Subcommand};
 
 const RELABEL_CHUNK_SIZE: usize = 5000;
-const LEASE_TTL_SECS: u64 = 300;
 
-/// Typed CLI skin (D2005 Phase 0): one `enum TiCommand` is the single source of
-/// truth for dispatch, `--help` text, and (later) the MCP tool surface.
+/// Typed CLI skin (D2005): one `enum TiCommand` is the single source of
+/// truth for dispatch and `--help` text.
 /// Every subcommand takes trailing passthrough args parsed by its own
-/// `run_*` entry point (zero behavior change in Phase 0). `--help`/`-h` is
+/// `run_*` entry point. `--help`/`-h` is
 /// intercepted per-subcommand BEFORE dispatch, so help can never launch work.
 #[derive(Parser)]
 #[command(name = "ti", version, about = "Titanium hub: gates, labels, training data")]
@@ -91,7 +84,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum TiCommand {
-    /// Build clean commits into _gate/exes/ and run a recorded SPRT against main
+    /// Run a multi-threaded Pentanomial SPRT gate (--baseline defaults to verified `main`!)
     #[command(name = "sprt")]
     Sprt {
         /// Passthrough args (parsed by the subcommand itself)
@@ -273,20 +266,6 @@ enum TiCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Start the HTTP job coordinator + live web dashboard (:8080)
-    #[command(name = "coordinator")]
-    Coordinator {
-        /// Passthrough args (parsed by the subcommand itself)
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
-    /// Connect to a coordinator and execute SPRT / relabel jobs
-    #[command(name = "worker")]
-    Worker {
-        /// Passthrough args (parsed by the subcommand itself)
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
 }
 
 /// Guard: `--help`/`-h` anywhere in a subcommand's trailing args prints that
@@ -311,7 +290,7 @@ fn variant_help(name: &str) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-/// D1041 helper, verbatim from the old inline `gen-fingerprint` match arm.
+/// D1041 helper shared by the `gen-fingerprint` match arm.
 fn run_gen_fingerprint(args: &[String]) -> ExitCode {
     match flag_str(args, "--out") {
         // D1041: record main's behaviour (after the full identity check) for ti gen --main-fingerprint on a box
@@ -333,7 +312,7 @@ fn run_gen_fingerprint(args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
-    // Phase 0 (D2005): clap validates shape FIRST (unknown subcommand -> exit 2;
+    // (D2005): clap validates shape FIRST (unknown subcommand -> exit 2;
     // per-subcommand --help is intercepted by arm!() and never launches work).
     let cli = Cli::parse();
     let Some(cmd) = cli.command else {
@@ -385,30 +364,17 @@ fn main() -> ExitCode {
         TiCommand::Bookprune { args } => arm!(&args, "bookprune", games::run_bookprune(&args)),
         TiCommand::Pool { args } => arm!(&args, "pool", games::run_pool(&args)),
         TiCommand::Harvest { args } => arm!(&args, "harvest", games::run_harvest(&args)),
-        TiCommand::Coordinator { args } => arm!(&args, "coordinator", run_coordinator(&args)),
-        TiCommand::Worker { args } => arm!(&args, "worker", run_worker(&args)),
     }
 }
 
 fn print_help() {
+    // Subcommand list is generated strictly from clap (D2109): the hand-written
+    // list went stale at 13 of 30+ subcommands.
+    let mut cmd = Cli::command();
+    let _ = cmd.write_help(&mut std::io::stdout());
+    println!();
     println!(
-        "titaniumtest â€” Fishtest/Fishnet/Bullet-style SPRT, Gate & Trainer Hub for Titanium Ataxx\n\
-         \n\
-         SUBCOMMANDS:\n\
-         \x20 gate         Build clean commits into _gate/exes/ and run a recorded SPRT against main\n\
-         \x20 sprt         Run a multi-threaded Pentanomial SPRT gate (--baseline defaults to verified `main`!)\n\
-         \x20 log          Show recorded gate history from docs/GATES.jsonl\n\
-         \x20 merge-check  Verify that a commit or net has a passing gate record against current main\n\
-         \x20 insight      Per-move evaluation & phase breakdown on <log>.games.jsonl\n\
-         \x20 analyze      Turning-point & blunder analysis on <log>.games.jsonl\n\
-         \x20 bookprune    Per-book-line decisiveness census; drop seat-decided lines into a pruned book\n\
-         \x20 spsa         Multi-threaded SPSA search tuner\n\
-         \x20 relabel      Zero-overhead persistent multi-threaded local relabeler\n\
-         \x20 train        Bullet-style native Rust sparse-feature NNUE trainer\n\
-         \x20 coordinator  Start the HTTP job coordinator + live web dashboard (:8080)\n\
-         \x20 worker       Connect to a coordinator and execute SPRT / relabel jobs\n\
-         \n\
-         EXAMPLES:\n\
+        "EXAMPLES:\n\
          \x20 ti gate --test HEAD --kind search --time-ms 100\n\
          \x20 ti sprt --candidate \"./target/release/titanium-cli.exe serve\" --time-ms 100\n\
          \x20         (automatically resolves, builds & verifies `origin/main` champion as baseline!)"
@@ -696,7 +662,7 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let data = fs::read(&bin_path).unwrap_or_else(|e| panic!("relabel: read {bin_path}: {e}"));
-    let total_rows = data.len() / 25;
+    let total_rows = data.len() / crate::geom::POS_REC_BYTES;
     let total_chunks = (total_rows + RELABEL_CHUNK_SIZE - 1) / RELABEL_CHUNK_SIZE;
 
     let mut todo_chunks = Vec::new();
@@ -888,24 +854,7 @@ fn run_train_subcmd(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
-fn flag_str(args: &[String], name: &str) -> Option<String> {
-    args.iter()
-        .position(|a| a == name)
-        .and_then(|i| args.get(i + 1))
-        .cloned()
-}
-
-fn flag_u64(args: &[String], name: &str) -> Option<u64> {
-    flag_str(args, name).and_then(|v| v.parse().ok())
-}
-
-fn flag_f64(args: &[String], name: &str) -> Option<f64> {
-    flag_str(args, name).and_then(|v| v.parse().ok())
-}
-
-fn has_flag(args: &[String], name: &str) -> bool {
-    args.iter().any(|a| a == name)
-}
+pub use ti_common::flags::{flag_f64, flag_str, flag_u64, has_flag};
 
 /// Automatically hill-climbs thread count from physical cores (`logical / 2`) up to
 /// `logical` hyperthreads, stopping as soon as throughput hits diminishing returns (< 2% gain)
@@ -1533,7 +1482,7 @@ fn normalize_engine_spec(spec: &str) -> String {
 }
 
 fn run_sprt_cli(args: &[String]) -> ExitCode {
-    let rules: u8 = match parse_rules(flag_str(args, "--rules").as_deref()) {
+    let rules: Rules = match parse_rules(flag_str(args, "--rules").as_deref()) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("sprt: {e}");
@@ -1571,7 +1520,7 @@ fn run_sprt_cli(args: &[String]) -> ExitCode {
             let expected_lbl = format!("exe {}", ms.exe_sha);
             // D594/D691/D1727: the verified main exe may carry resource-only flags (e.g. `--tt-bits 22`),
             // `--bz` under Botzone rules (default), and `--classic` only under non-Botzone rules; anything else stays refused.
-            let is_bz_rules = rules == 2;
+            let is_bz_rules = rules == Rules::Botzone;
             let extra_ok = main_extra_args_ok(&raw_base_spec, &ms.spec(), is_bz_rules);
             let is_exact_main = base_lbl == expected_lbl && (raw_base_spec.trim() == ms.spec().trim() || extra_ok);
             if !is_exact_main {
@@ -2008,7 +1957,7 @@ fn run_coordinator(args: &[String]) -> ExitCode {
         (Some(bin_p), Some(out_d)) => {
             fs::create_dir_all(out_d).expect("coordinator: create relabel-out dir");
             let meta = fs::metadata(bin_p).unwrap_or_else(|e| panic!("coordinator: {bin_p}: {e}"));
-            let n_pos = (meta.len() as usize) / 25;
+            let n_pos = (meta.len() as usize) / crate::geom::POS_REC_BYTES;
             let n_chunks = (n_pos + RELABEL_CHUNK_SIZE - 1) / RELABEL_CHUNK_SIZE;
             let mut done = vec![false; n_chunks];
             for cid in 0..n_chunks {
@@ -2634,19 +2583,28 @@ mod thought_tests {
 
     #[test]
     fn parse_rules_defaults_to_botzone() {
-        assert_eq!(parse_rules(None), Ok(2));
-        assert_eq!(parse_rules(Some("botzone")), Ok(2));
-        assert_eq!(parse_rules(Some("classic")), Ok(0));
-        assert_eq!(parse_rules(Some("libataxx")), Ok(1));
+        assert_eq!(parse_rules(None), Ok(Rules::Botzone));
+        assert_eq!(parse_rules(Some("botzone")), Ok(Rules::Botzone));
+        assert_eq!(parse_rules(Some("classic")), Ok(Rules::Classic));
+        assert_eq!(parse_rules(Some("libataxx")), Ok(Rules::Libataxx));
         assert!(parse_rules(Some("bogus")).is_err());
     }
 }
 
-fn parse_rules(raw: Option<&str>) -> Result<u8, String> {
+/// Board-rules variant (was magic 0/1/2; D2109).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[repr(u8)]
+enum Rules {
+    Classic = 0,
+    Libataxx = 1,
+    Botzone = 2,
+}
+
+fn parse_rules(raw: Option<&str>) -> Result<Rules, String> {
     match raw {
-        None | Some("botzone") => Ok(2),
-        Some("classic") => Ok(0),
-        Some("libataxx") => Ok(1),
+        None | Some("botzone") => Ok(Rules::Botzone),
+        Some("classic") => Ok(Rules::Classic),
+        Some("libataxx") => Ok(Rules::Libataxx),
         Some(r) => Err(format!("--rules botzone|classic|libataxx, got {r}")),
     }
 }

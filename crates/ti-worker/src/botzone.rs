@@ -25,38 +25,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
 
-fn flag(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
-}
+use ti_common::flags::flag;
 
-/// Image of square (x, y) under symmetry k of the dihedral group D4.
-fn d4(k: usize, x: i32, y: i32) -> (i32, i32) {
-    match k {
-        0 => (x, y),
-        1 => (6 - x, y),
-        2 => (x, 6 - y),
-        3 => (6 - x, 6 - y),
-        4 => (y, x),
-        5 => (6 - y, x),
-        6 => (y, 6 - x),
-        _ => (6 - y, 6 - x),
-    }
-}
-
-fn map_bb(k: usize, mut bb: u64) -> u64 {
-    let mut out = 0u64;
-    while bb != 0 {
-        let s = bb.trailing_zeros() as i32;
-        bb &= bb - 1;
-        let (x, y) = d4(k, s % 7, s / 7);
-        out |= 1u64 << (y * 7 + x);
-    }
-    out
-}
-
-/// Lexicographically smallest image of (occ0, occ1, blockers) over the 8 symmetries.
+/// Canonical board triple (shared geometry module; min over all 8 D4 symmetries).
 fn canon(o0: u64, o1: u64, bl: u64) -> (u64, u64, u64) {
-    (0..8).map(|k| (map_bb(k, o0), map_bb(k, o1), map_bb(k, bl))).min().unwrap()
+    crate::geom::canon3(o0, o1, bl)
 }
 
 struct Pos {
@@ -635,7 +608,7 @@ fn run(args: &[String]) -> Result<(), String> {
     let mut meta = std::io::BufWriter::new(fs::File::create(&meta_p).map_err(|e| e.to_string())?);
     let _ = writeln!(meta, "row\tn\tw\tl\td\tavg_margin\tfirst_ply\tmovers\tmatches");
     for (row, ((o0, o1, bl, turn), a)) in agg.iter().enumerate() {
-        let mut rec = [0u8; 25];
+        let mut rec = [0u8; crate::geom::POS_REC_BYTES];
         rec[0..8].copy_from_slice(&o0.to_le_bytes());
         rec[8..16].copy_from_slice(&o1.to_le_bytes());
         rec[16..24].copy_from_slice(&bl.to_le_bytes());
@@ -696,9 +669,17 @@ mod tests {
     #[test]
     fn canon_is_symmetric_invariant() {
         let (o0, o1) = (0b1000001u64 | (1 << 24), 1u64 << 42 | 1 << 6);
-        let c = canon(o0, o1, 0);
+        let c = crate::geom::canon3(o0, o1, 0);
         for k in 0..8 {
-            assert_eq!(canon(map_bb(k, o0), map_bb(k, o1), 0), c, "symmetry {k}");
+            assert_eq!(
+                crate::geom::canon3(
+                    crate::geom::transform_bb(o0, k),
+                    crate::geom::transform_bb(o1, k),
+                    0
+                ),
+                c,
+                "symmetry {k}"
+            );
         }
     }
 
@@ -706,7 +687,7 @@ mod tests {
     fn start_position_is_fixed_by_the_group_up_to_colour() {
         // the four corners map to corners; stone counts survive every symmetry
         for k in 0..8 {
-            assert_eq!(map_bb(k, (1 << 0) | (1 << 48)).count_ones(), 2);
+            assert_eq!(crate::geom::transform_bb((1 << 0) | (1 << 48), k).count_ones(), 2);
         }
     }
 }

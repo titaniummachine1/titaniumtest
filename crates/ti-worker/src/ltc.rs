@@ -6,9 +6,9 @@
 //! as `ti gen`); the legacy serve-based path is kept ONLY for explicit opt-outs below.
 //!
 //! The prover (zataxx-bz) answers a different question: "is this position a forced win, and in how many plies".
-//! Titanium cannot match it for proving (74% of its proofs at 1 s, and none of the ones zataxx misses), but a
-//! 1-second Titanium search is ~700k nodes - 45x deeper than the 5k/15k labels the dataset carries - so for the
-//! positions WITHOUT a proof it is the strongest label we can produce, and it is in the units the net trains on.
+//! Titanium cannot match it for proving (74% of its proofs at 1 s, and none of the ones zataxx misses), but an
+//! LTC-tier Titanium search (>=100k nodes / >=250 ms) is the strongest label we can produce for the positions
+//! WITHOUT a proof, and it is in the units the net trains on.
 //!
 //! Output (STEM.tsv, one line per position): the game, ply, both bitboards, the side to move, stones, Titanium's
 //! score, depth, nodes, ms, its best move and the move code. Nothing else is written: the merge into a .tdat

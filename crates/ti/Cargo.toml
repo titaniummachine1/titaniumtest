@@ -10,4 +10,5 @@ name = "ti"
 path = "src/main.rs"
 
 [dependencies]
+ti-common = { path = "../ti-common" }
 clap = { version = "4", features = ["derive"] }

@@ -34,9 +34,7 @@ struct Knob {
     a: f64,
 }
 
-fn flag(args: &[String], name: &str) -> Option<String> {
-    args.iter().position(|a| a == name).and_then(|i| args.get(i + 1)).cloned()
-}
+use ti_common::flags::flag;
 
 fn rng_next(s: &mut u64) -> u64 {
     // xorshift64*
