@@ -15,6 +15,7 @@ mod mapper;
 mod modal;
 mod probe;
 mod shrink;
+mod slicepol;
 #[cfg(feature = "gpu")]
 mod gpu;
 #[cfg(feature = "gpu")]

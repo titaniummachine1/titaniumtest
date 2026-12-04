@@ -388,9 +388,10 @@ pub fn run_data(args: &[String]) -> ExitCode {
         Some("bestmove") => crate::gamedata::run_bestmove(args),
         Some("stitch") => crate::gamedata::run_stitch(args),
         Some("queue-relabel") => crate::gamedata::run_queue_relabel(args),
+        Some("slice-policy") => crate::slicepol::run_slice_policy(args),
         Some("split-targets") => crate::gamedata::run_split_targets(args),
         _ => {
-            eprintln!("usage: ti data <pack|sample|mix|stats|check-targets|check-leak|chains|lambda|chain-audit|pack-games|games-stat|games-tdat|ltc-merge|bestmove> ...");
+            eprintln!("usage: ti data <pack|sample|mix|stats|check-targets|check-leak|chains|lambda|chain-audit|pack-games|games-stat|games-tdat|ltc-merge|bestmove|slice-policy> ...");
             ExitCode::FAILURE
         }
     }
