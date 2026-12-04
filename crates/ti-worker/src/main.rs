@@ -218,13 +218,6 @@ enum TiCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
-    /// Cast ranked manual Botzone matches from the hub (env creds only)
-    #[command(name = "botzone-challenge")]
-    BotzoneChallenge {
-        /// Passthrough args (parsed by the subcommand itself)
-        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
-        args: Vec<String>,
-    },
     /// Turning-point and blunder analysis on <log>.games.jsonl
     #[command(name = "analyze")]
     Analyze {

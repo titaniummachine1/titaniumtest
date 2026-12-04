@@ -1,43 +1,13 @@
-[package]
-name = "titanium-hub"
-version = "0.1.0"
-edition = "2021"
-description = "ti: the one Titanium tool hub (SPRT gates, books, relabel, NNUE training, coordinator/worker). Moved from the engine repo (crates/titanium-hub, exp/ti-hub 1927bf7); builds against the PUBLISHED engine only."
-license = "MIT"
+[workspace]
+resolver = "2"
+members = ["crates/ti", "crates/ti-worker", "crates/ti-common"]
+exclude = ["lab"]
 
-[[bin]]
-name = "ti"
-path = "src/main.rs"
-
-[dependencies]
-# Phase 0 (D2005): clap v4 derive for the typed CLI dispatch (enum Command +
-# trailing passthrough args; --help intercepted globally, unknown flags exit 2).
-clap = { version = "4", features = ["derive"] }
-# Published engine, pinned to the CURRENT champion (origin/main 0120fd12, D929). LAWS A12: bump this rev in the same turn as
-# every promotion; `ti gen` / `ti relabel` refuse to run when the linked engine differs from main anyway. Local work uses
-# the gitignored .cargo/config.toml with
-#   [patch."https://github.com/titaniummachine1/titanium-ataxx"]
-#   titanium = { path = "C:/gitProjects/mainpromo-ataxx/crates/titanium" }
-titanium = { git = "https://github.com/titaniummachine1/titanium-ataxx", rev = "0120fd12" }
-
-flate2 = "1.1"
-serde_json = "1"
-# Game DAG store (src/dag.rs): Turso, the in-process Rust database (NATIVE storage format, NOT
-# SQLite: no other tool can open the file; MVCC parallel writers). All access via `ti dag`.
-# default-features off: the `fts` feature needs zstd-sys (C build, fails on windows-gnu); `mimalloc` is not needed.
-# Windows build needs llvm-mingw on PATH (C:\gitProjects\toolchains\llvm-mingw-20261006-ucrt-x86_64\bin) for dlltool.
-turso = { version = "=0.8.3", default-features = false }
-# GPU backend (bullet, pinned). `--features gpu` type-checks anywhere; `--features cuda` needs the CUDA toolkit (Modal image).
-bullet-trainer = { git = "https://github.com/jw1912/bullet", rev = "da426a49b2a4b79a55a87031cd51c89bdf1ff030", optional = true }
-bullet-compiler = { git = "https://github.com/jw1912/bullet", rev = "da426a49b2a4b79a55a87031cd51c89bdf1ff030", optional = true }
-bullet-gpu = { git = "https://github.com/jw1912/bullet", rev = "da426a49b2a4b79a55a87031cd51c89bdf1ff030", optional = true }
-
-[features]
-gpu = ["dep:bullet-trainer", "dep:bullet-compiler", "dep:bullet-gpu"]
-cuda = ["gpu", "bullet-trainer/cuda"]
-# D1304: build against an engine whose smallnet module is the ZX (TSN2) design, so `snarch --export-zx` can score the
-# exported blob through the engine code
-zxengine = []
+# Pinned C compiler for Windows-gnu builds (D2032/D2067): cc-rs + simsimd use
+# this instead of PATH discovery; changing it invalidates simsimd/turso fingerprints.
+# NOTE: [patch] must live in this workspace root to apply to all members.
+[patch."https://github.com/titaniummachine1/titanium-ataxx"]
+titanium = { path = "C:/gitProjects/mainpromo-ataxx/crates/titanium" }
 
 [profile.release]
 opt-level = 3

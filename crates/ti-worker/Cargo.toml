@@ -1,0 +1,26 @@
+[package]
+name = "ti-worker"
+version = "0.1.0"
+edition = "2021"
+description = "Titanium hub worker: gates, labels, training data (turso-backed store, engine search)"
+license = "MIT"
+
+[[bin]]
+name = "ti-worker"
+path = "src/main.rs"
+
+[dependencies]
+ti-common = { path = "../ti-common" }
+clap = { version = "4", features = ["derive"] }
+titanium = { git = "https://github.com/titaniummachine1/titanium-ataxx", rev = "0120fd12" }
+flate2 = "1.1"
+serde_json = "1"
+turso = { version = "=0.8.3", default-features = false }
+bullet-trainer = { git = "https://github.com/jw1912/bullet", rev = "da426a49b2a4b79a55abd1969e89f5ecd953bcb3", optional = true }
+bullet-compiler = { git = "https://github.com/jw1912/bullet", rev = "da426a49b2a4b79a55abd1969e89f5ecd953bcb3", optional = true }
+bullet-gpu = { git = "https://github.com/jw1912/bullet", rev = "da426a49b2a4b79a55abd1969e89f5ecd953bcb3", optional = true }
+
+[features]
+gpu = ["dep:bullet-trainer", "dep:bullet-compiler", "dep:bullet-gpu"]
+cuda = ["gpu", "bullet-trainer/cuda"]
+zxengine = []

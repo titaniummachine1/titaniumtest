@@ -1,0 +1,13 @@
+[package]
+name = "ti"
+version = "0.1.0"
+edition = "2021"
+description = "Titanium thin CLI: dispatch, botzchal, worker spawning (no turso, no engine)"
+license = "MIT"
+
+[[bin]]
+name = "ti"
+path = "src/main.rs"
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }

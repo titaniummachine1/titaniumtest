@@ -1,0 +1,13 @@
+[package]
+name = "ti-common"
+version = "0.1.0"
+edition = "2021"
+description = "Titanium hub shared core (typed config hash, preflight)"
+license = "MIT"
+
+[lib]
+name = "ti_common"
+path = "src/lib.rs"
+
+[dependencies]
+serde_json = "1"
