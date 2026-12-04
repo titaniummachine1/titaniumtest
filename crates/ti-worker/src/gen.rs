@@ -10,7 +10,7 @@
 //!
 //!   ti gen --out STEM [--games 500] [--unsafe-fixed-nodes N] [--threads auto]
 //!          [--seq-dag DB (default data/dag/seq_dag.db)] [--src NAME] [--book FILE] [--book0 N]
-//!          [--label-dump FILE]
+//!          [--label-dump FILE] [--label-from-ply N (default 4: skip armD labels on opening plies)]
 //!
 //! LAWS A12 (D927): the engine is the current main, proved before the first game by `genguard::require_main_engine`
 //! (node-for-node equal to the main gate exe); --network / --policy / --tt-bits / --time-ms are refused, TT = 2^22;
@@ -154,7 +154,7 @@ struct Counters {
     /// every move the engine can choose had been played; novelty ignored, best move taken
     all_seen: AtomicU64,
     least_sw: AtomicU64,
-    /// engine searches made (1 per ply, 2 when the first choice had been played already)
+    /// engine searches made (fixed-budget first choices + exclusion re-searches; armD-labeled plies skip the fixed search)
     searches: AtomicU64,
     /// wall time all threads spent in DAG reads and write-backs (nanoseconds, summed over threads)
     dag_ns: AtomicU64,
@@ -174,6 +174,12 @@ struct Counters {
     armd_skipped: AtomicU64,
     /// armD label nodes spent in total (canary: compare vs ~2,638/row reference)
     armd_nodes: AtomicU64,
+    /// unlabeled plies (opening book skip + R0 tail fast playout): best_bin filler
+    unlabeled_plies: AtomicU64,
+    /// games that entered R0 tail mode
+    tail_games: AtomicU64,
+    /// tail games whose real result contradicts the leader at the trigger
+    tail_flip: AtomicU64,
     /// reason histogram for the canary report
     armd_reasons: Mutex<HashMap<&'static str, u64>>,
 }
@@ -189,9 +195,28 @@ pub(crate) fn fixed_budget_needs_experiment(
     (unsafe_fixed.is_some() || explicit_nodes.is_some()) && exp.is_none()
 }
 
+/// R0-tail trigger (counsel D3): two consecutive LABELED R0 plies with the same
+/// absolute leader start unlabeled fast playout. Movers alternate sides, so an
+/// equal leader shows as opposite signs; the leader is the winning side.
+/// Non-R0 plies reset the streak. Returns Some(absolute winning side 0/1).
+/// Absolute colors: occ[0] = black = side to move when turn == 0.
+pub(crate) fn r0_tail_update(prev: &mut Option<(i8, u8)>, reason: &str, score: i32, turn: u8) -> Option<u8> {
+    if reason != "R0_saturated" {
+        *prev = None;
+        return None;
+    }
+    let s = score.signum() as i8;
+    let out = match *prev {
+        Some((ps, _)) if s != 0 && ps != 0 && s != ps => Some(if score > 0 { turn } else { 1 - turn }),
+        _ => None,
+    };
+    *prev = Some((s, turn));
+    out
+}
+
 pub fn run_gen(args: &[String]) -> ExitCode {
     let Some(out) = crate::flag_str(args, "--out") else {
-        eprintln!("usage: ti gen --out STEM [--games 500] [--unsafe-fixed-nodes N] [--threads auto] [--seq-dag DB] [--src NAME] [--book FILE] [--book0 N] [--stop-file PATH (default: STOP in the --out folder)] [--label-dump FILE]");
+        eprintln!("usage: ti gen --out STEM [--games 500] [--unsafe-fixed-nodes N] [--threads auto] [--seq-dag DB] [--src NAME] [--book FILE] [--book0 N] [--stop-file PATH (default: STOP in the --out folder)] [--label-dump FILE] [--label-from-ply N (default 4: skip armD labels on opening plies)]");
         eprintln!("  default labels: armD greedy-regret (D1827, shared with ti ltc); fixed-budget labels require explicit --unsafe-fixed-nodes N (never for training data)");
         return ExitCode::FAILURE;
     };
@@ -240,6 +265,9 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     let explicit_nodes = crate::flag_u64(args, "--nodes");
     let use_armd = unsafe_fixed.is_none() && explicit_nodes.is_none();
     let nodes = unsafe_fixed.or(explicit_nodes).unwrap_or_else(|| crate::genguard::standard().nodes);
+    // DXXXX: unlabeled opening plies (book-induced duplicates carry no learning signal;
+    // verified by the 60 s throughput test before changing the default of 4).
+    let label_from_ply = crate::flag_u64(args, "--label-from-ply").unwrap_or(4) as u32;
     if fixed_budget_needs_experiment(unsafe_fixed, explicit_nodes, &exp) {
         eprintln!("gen: --unsafe-fixed-nodes / --nodes select the legacy fixed-budget labeler, which is EXPERIMENT-ONLY (pass --experiment NAME); the standard path always uses armD");
         return ExitCode::FAILURE;
@@ -463,6 +491,12 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                         let mut played: Vec<Move> = Vec::new();
                         let mut reserved: Vec<(u64, u16)> = Vec::new();
                         let mut ply = 0u32;
+                        // R0 tail mode (counsel D3): two consecutive labeled R0 plies with the
+                        // same absolute leader switch the rest of the game to unlabeled warm
+                        // fast playout; trigger_leader audits the decision at game end.
+                        let mut tail = false;
+                        let mut prev_r0: Option<(i8, u8)> = None;
+                        let mut trigger_leader: Option<u8> = None;
                         let mut ml = MoveList::new();
                         while !b.bz_over() && ply < 400 && b.has_moves(b.turn) {
                             let limits = SearchLimits {
@@ -490,8 +524,78 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                                     }
                                 }
                             }
-                            let first = searcher.search_bz(&b, &limits);
-                            cnt.searches.fetch_add(1, Ordering::Relaxed);
+                            // First choice: the armD label's own move on labeled plies (a single cold run
+                            // doubles as move source + label; counsel D1/D2). Unlabeled plies (book skip,
+                            // R0 tail) and legacy mode keep the fixed-budget search exactly as before.
+                            let unlabeled = tail || (use_armd && ply < label_from_ply);
+                            let mut lab_best: Option<Move> = None;
+                            let mut lab_ts: i16 = crate::gamedata::NO_SCORE;
+                            let mut lab_reason: &'static str = "";
+                            let mut lab_score: i32 = 0;
+                            let first: titanium::search::SearchResult;
+                            if use_armd && !unlabeled {
+                                let lab = crate::armlabel::label_position(&mut label_searcher, nn, b.occ[0], b.occ[1], b.turn);
+                                cnt.armd_labels.fetch_add(1, Ordering::Relaxed);
+                                cnt.armd_nodes.fetch_add(lab.nodes, Ordering::Relaxed);
+                                *cnt.armd_reasons.lock().unwrap().entry(lab.reason).or_insert(0) += 1;
+                                if lab.reason.starts_with("fuse") || lab.reason == "R4_depthcap" {
+                                    cnt.armd_fuse.fetch_add(1, Ordering::Relaxed);
+                                }
+                                let use_s = match lab.use_ {
+                                    crate::armlabel::LabelUse::Keep => "keep",
+                                    crate::armlabel::LabelUse::ProvenMate => { cnt.armd_skipped.fetch_add(1, Ordering::Relaxed); "mate:proven" }
+                                    crate::armlabel::LabelUse::DropPoison => { cnt.armd_poison.fetch_add(1, Ordering::Relaxed); "drop:poison" }
+                                    crate::armlabel::LabelUse::SkipTooEasy => { cnt.armd_skipped.fetch_add(1, Ordering::Relaxed); "skip:too-easy" }
+                                };
+                                if let Some(w) = &label_dump {
+                                    // D24 canary join key: absolute position + full label. best_code is
+                                    // lab.best's move code (0 when None) — identical to ltc's code column.
+                                    let best_code = lab.best.map(titanium::ttcodec::move_code).unwrap_or(0);
+                                    let _ = writeln!(w.lock().unwrap(), "{game}\t{ply}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{best_code}", b.occ[0], b.occ[1], b.turn, lab.score, lab.nodes, lab.depth, lab.reason, use_s);
+                                }
+                                lab_best = lab.best;
+                                lab_ts = match lab.use_ {
+                                    crate::armlabel::LabelUse::Keep => titanium::ttcodec::enc_score(lab.score),
+                                    _ => crate::gamedata::NO_SCORE,
+                                };
+                                lab_reason = lab.reason;
+                                lab_score = lab.score;
+                                // R0 tail trigger (counsel D3): two consecutive labeled R0 plies with
+                                // the same absolute leader; movers alternate, so equal leader = opposite signs.
+                                match r0_tail_update(&mut prev_r0, lab.reason, lab.score, b.turn) {
+                                    Some(leader) => {
+                                        if !tail {
+                                            tail = true;
+                                            trigger_leader = Some(leader);
+                                            cnt.tail_games.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                    None => {}
+                                }
+                                match lab.best {
+                                    Some(m0) => {
+                                        first = titanium::search::SearchResult {
+                                            best: Some(m0),
+                                            score: lab.score,
+                                            depth: lab.depth,
+                                            nodes: lab.nodes,
+                                            ..Default::default()
+                                        };
+                                    }
+                                    None => {
+                                        // fuse_no_depth (no iterations ran): fall back to the fixed search for the move
+                                        let f = searcher.search_bz(&b, &limits);
+                                        cnt.searches.fetch_add(1, Ordering::Relaxed);
+                                        let Some(m0) = f.best else { break };
+                                        first = f;
+                                    }
+                                }
+                            } else {
+                                let f = searcher.search_bz(&b, &limits);
+                                cnt.searches.fetch_add(1, Ordering::Relaxed);
+                                let Some(m0) = f.best else { break };
+                                first = f;
+                            }
                             let Some(m0) = first.best else { break };
                             let top: Option<(Move, i16)> = Some((m0, safe_gen_score(&first)));
                             cnt.plies.fetch_add(1, Ordering::Relaxed);
@@ -552,38 +656,21 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                             *fly.lock().unwrap().entry(h).or_default().entry(code).or_insert(0) += 1;
                             reserved.push((h, code));
                             h = seq_child(h, code);
-                            // best-move label = the engine's own first choice and its 5k score, whether or not novelty made it
-                            // D24: best_bin carries the armD label into the .tbst; the .tgam holds what was played.
-                            // WHY armD HERE (DO NOT SIMPLIFY): best_bin must carry the armD dynamic label.
-                        let (tm, ts) = if use_armd {
-                            let lab = crate::armlabel::label_position(&mut label_searcher, nn, b.occ[0], b.occ[1], b.turn);
-                            cnt.armd_labels.fetch_add(1, Ordering::Relaxed);
-                            cnt.armd_nodes.fetch_add(lab.nodes, Ordering::Relaxed);
-                            *cnt.armd_reasons.lock().unwrap().entry(lab.reason).or_insert(0) += 1;
-                            if lab.reason.starts_with("fuse") || lab.reason == "R4_depthcap" {
-                                cnt.armd_fuse.fetch_add(1, Ordering::Relaxed);
-                            }
-                            let use_s = match lab.use_ {
-                                crate::armlabel::LabelUse::Keep => "keep",
-                                crate::armlabel::LabelUse::ProvenMate => { cnt.armd_skipped.fetch_add(1, Ordering::Relaxed); "mate:proven" }
-                                crate::armlabel::LabelUse::DropPoison => { cnt.armd_poison.fetch_add(1, Ordering::Relaxed); "drop:poison" }
-                                crate::armlabel::LabelUse::SkipTooEasy => { cnt.armd_skipped.fetch_add(1, Ordering::Relaxed); "skip:too-easy" }
+                            // best-move label: armD's own best on labeled plies (computed above, same cold run
+                            // as the first choice); (0, NO_SCORE) filler on unlabeled plies so best_bin stays
+                            // aligned with plies_bin; legacy fixed-budget best exactly as before.
+                            let (tm, ts): (u16, i16) = if use_armd && !unlabeled {
+                                (titanium::ttcodec::move_code(lab_best.unwrap_or(mv)), lab_ts)
+                            } else if use_armd {
+                                // Unlabeled ply (opening skip / R0 tail fast playout): filler keeps
+                                // best_bin aligned with plies_bin; games-tdat drops filler plies.
+                                cnt.unlabeled_plies.fetch_add(1, Ordering::Relaxed);
+                                (0u16, crate::gamedata::NO_SCORE)
+                            } else {
+                                let (m, s) = top.unwrap_or_else(|| (mv, safe_gen_score(&r)));
+                                (titanium::ttcodec::move_code(m), s)
                             };
-                            if let Some(w) = &label_dump {
-                                // D24 canary join key: absolute position + full label. best_code is
-                                // lab.best's move code (0 when None) — identical to ltc's code column.
-                                let best_code = lab.best.map(titanium::ttcodec::move_code).unwrap_or(0);
-                                let _ = writeln!(w.lock().unwrap(), "{game}\t{ply}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{best_code}", b.occ[0], b.occ[1], b.turn, lab.score, lab.nodes, lab.depth, lab.reason, use_s);
-                            }
-                            let ts = match lab.use_ {
-                                crate::armlabel::LabelUse::Keep => titanium::ttcodec::enc_score(lab.score),
-                                _ => crate::gamedata::NO_SCORE,
-                            };
-                            (lab.best.unwrap_or(mv), ts)
-                        } else {
-                            top.unwrap_or_else(|| (mv, safe_gen_score(&r)))
-                        };
-                            best_bin.push((titanium::ttcodec::move_code(tm), ts));
+                            best_bin.push((tm, ts));
                             plies_bin.push((titanium::ttcodec::move_code(mv) | ((r.depth as u16).min(63) << 10), safe_gen_score(&r)));
                             played.push(mv);
                             b = b.make(mv);
@@ -591,6 +678,14 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                         }
                         let (bx, bo) = b.bz_counts();
                         let res = if bx > bo { 2u8 } else if bx < bo { 0u8 } else { 1u8 };
+                        // R0-tail audit: the leader at the trigger must win; a flip means the
+                        // trigger fired on a position that was not actually decided (tighten it).
+                        if let Some(leader) = trigger_leader {
+                            let (cb, cw) = (b.occ[0].count_ones(), b.occ[1].count_ones());
+                            if cb != cw && (if cb > cw { 0u8 } else { 1u8 }) != leader {
+                                cnt.tail_flip.fetch_add(1, Ordering::Relaxed);
+                            }
+                        }
                         // the game goes into the sequence DAG first; its game id is written to the file with it
                         let t_w = std::time::Instant::now();
                         let stored = conn.record(&src, idx_base + game as i64, start, &played, res, true)?;
@@ -678,6 +773,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
         reasons.sort_by(|a, b| b.1.cmp(&a.1));
         let rs: Vec<String> = reasons.iter().map(|(k, v)| format!("{k}={v}")).collect();
         eprintln!("gen: armD labels {} (mean {:.0} nodes/ply, poison-dropped {}, too-easy-skipped {}) | reasons: {}", n, g(&cnt.armd_nodes) as f64 / n as f64, g(&cnt.armd_poison), g(&cnt.armd_skipped), rs.join(" "));
+        eprintln!("gen: unlabeled plies {} (opening skip + R0 tail); tail games {}, tail flips {}", g(&cnt.unlabeled_plies), g(&cnt.tail_games), g(&cnt.tail_flip));
     }
     ExitCode::SUCCESS
 }
@@ -778,5 +874,29 @@ mod fixed_budget_gating_tests {
         assert!(!fixed_budget_needs_experiment(Some(5000), None, &Some("x".into())));
         assert!(!fixed_budget_needs_experiment(None, Some(5000), &Some("x".into())));
         assert!(!fixed_budget_needs_experiment(None, None, &None));
+    }
+    #[test]
+    fn r0_tail_needs_two_consecutive_same_leader() {
+        use super::r0_tail_update;
+        let mut st = None;
+        // first R0: no trigger yet
+        assert_eq!(r0_tail_update(&mut st, "R0_saturated", 800, 0), None);
+        // non-R0 resets the streak
+        assert_eq!(r0_tail_update(&mut st, "R3_accel", 750, 1), None);
+        // mover 1 R0 winning (+750): first of a streak
+        assert_eq!(r0_tail_update(&mut st, "R0_saturated", 750, 1), None);
+        // mover 0 R0 losing (-800): same absolute leader (1) two in a row
+        assert_eq!(r0_tail_update(&mut st, "R0_saturated", -800, 0), Some(1));
+        // streak continues while R0 holds (no re-trigger needed; tail is already on)
+        assert_eq!(r0_tail_update(&mut st, "R0_saturated", -810, 0), None);
+    }
+    #[test]
+    fn r0_tail_ignores_zero_and_flips() {
+        use super::r0_tail_update;
+        let mut st = None;
+        assert_eq!(r0_tail_update(&mut st, "R0_saturated", 800, 0), None);
+        // zero score: no leader, no trigger (but streak state updates)
+        assert_eq!(r0_tail_update(&mut st, "R0_saturated", 0, 1), None);
+        assert_eq!(r0_tail_update(&mut st, "R0_saturated", -800, 0), None);
     }
 }
