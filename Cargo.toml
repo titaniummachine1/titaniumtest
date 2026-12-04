@@ -43,3 +43,15 @@ zxengine = []
 opt-level = 3
 lto = "thin"
 codegen-units = 1
+
+# Phase 1 fast iteration (D2067): hub tools compile in seconds; heavy deps stay
+# release-hot. `package."*"` covers all non-workspace deps (turso, serde, clap,
+# engine via path patch); ti itself stays opt-level 0 + debuginfo lite.
+[profile.dev]
+opt-level = 0
+debug = "line-tables-only"
+incremental = true
+
+[profile.dev.package."*"]
+opt-level = 3
+debug = 0

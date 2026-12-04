@@ -77,7 +77,7 @@ fn login(jar_s: &str) -> Result<(), String> {
         }
     }
     let email = std::env::var("TI_BOTZONE_EMAIL").unwrap_or_default();
-    let password = std::env::var("TI_BOTZONE_PASSWORD").unwrap_or_default();
+    let mut password = std::env::var("TI_BOTZONE_PASSWORD").unwrap_or_default();
     if email.is_empty() || password.is_empty() {
         return Err("set TI_BOTZONE_COOKIE or TI_BOTZONE_EMAIL + TI_BOTZONE_PASSWORD in the environment (never as flags)".into());
     }
@@ -87,6 +87,9 @@ fn login(jar_s: &str) -> Result<(), String> {
         &["-c", jar_s, "-o", "NUL"],
         false,
     )?;
+    // Best-effort secret hygiene (GLM counsel): clear the password bytes
+    // (a dedicated zeroize crate would use volatile writes).
+    password.replace_range(.., &"\0".repeat(password.len()));
     drop(password);
     verify_session(jar_s)?;
     eprintln!("botzone-challenge: logged in");
@@ -94,11 +97,15 @@ fn login(jar_s: &str) -> Result<(), String> {
 }
 
 fn setup_page(jar_s: &str, bot: &str) -> Result<String, String> {
-    curl(
+    let html = curl(
         &format!("url = \"{BASE}/game/ranklist/match/{bot}\"\n"),
         &["-b", jar_s, "-L", "--max-time", "120"],
         false,
-    )
+    )?;
+    if html.contains("?msg=notlogin") || html.contains("还没有登录") {
+        return Err("session expired or not logged in (setup page redirected to login); refresh TI_BOTZONE_COOKIE or log in again".into());
+    }
+    Ok(html)
 }
 
 struct OppPick {
@@ -132,7 +139,8 @@ fn resolve_opponent(html: &str, name: &str) -> Result<OppPick, String> {
         let mut field: Option<String> = None;
         let mut k = 0usize;
         while let Some(j) = row[k..].find("<input") {
-            let tag = &row[k + j..(k + j + 500).min(row.len())];
+            let s = k + j;
+            let tag = row.get(s..(s + 500).min(row.len())).unwrap_or("");
             if tag.contains("checkbox") {
                 if let Some(n0) = tag.find("name=\"") {
                     let rest = &tag[n0 + 6..];
@@ -161,39 +169,80 @@ fn find_match_id(s: &str) -> Option<String> {
         }
         k += j + 1;
     }
+    // JSON fallback: {"matchid":"<hex>"} / {"match_id":"<hex>"} / {"id":"<hex>"}
+    for key in ["\"matchid\"", "\"match_id\"", "\"id\""] {
+        let mut k = 0usize;
+        while let Some(j) = s[k..].find(key) {
+            let rest = &s[k + j + key.len()..];
+            let rest = rest.trim_start_matches(|c: char| c == ':' || c == '"' || c == '\'' || c == ' ');
+            let id: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).take(64).collect();
+            if id.len() >= 20 {
+                return Some(id);
+            }
+            k += j + 1;
+        }
+    }
     None
 }
 
-/// Submit the challenge form found in the setup page. Returns the new match id.
-fn submit(html: &str, jar_s: &str, bot: &str, pick: &OppPick) -> Result<String, String> {
-    let f0 = html.find("<form").ok_or("no <form> on the setup page; rerun with --print-setup and extend the parser")?;
-    let fend = html[f0..].find('>').ok_or("malformed <form> tag")?;
-    let tag = &html[f0..f0 + fend];
-    let action = if let Some(a0) = tag.find("action=\"") {
-        let rest = &tag[a0 + 8..];
-        let a1 = rest.find('"').ok_or("malformed form action")?;
-        rest[..a1].to_string()
-    } else {
-        String::new()
-    };
+/// Locate the challenge `<form>` containing the opponent checkbox `marker`
+/// (`name="..."`). Never falls back to the first form: posting the wrong form
+/// (e.g. the navbar login form) is worse than failing loudly.
+fn find_form<'a>(html: &'a str, marker: &str) -> Result<(String, &'a str), String> {
+    let mut k = 0usize;
+    while k < html.len() {
+        let j = match html[k..].find("<form") {
+            Some(j) => j,
+            None => break,
+        };
+        let s = k + j;
+        let fend = html[s..].find('>').map(|i| s + i).ok_or("malformed <form> tag")?;
+        let tag = &html[s..fend];
+        let mut action = String::new();
+        if let Some(a0) = tag.find("action=\"") {
+            let rest = &tag[a0 + 8..];
+            let a1 = rest.find('"').ok_or("malformed form action")?;
+            action = rest[..a1].to_string();
+        }
+        let close = html[fend..].find("</form>").map(|i| fend + i).unwrap_or(html.len());
+        let body = &html[fend..close];
+        if body.contains(marker) {
+            return Ok((action, body));
+        }
+        k = close + 1;
+    }
+    Err(format!("no <form> containing {marker} on the setup page; rerun with --print-setup and extend the parser"))
+}
+
+/// Build the challenge POST (URL + fields) from the setup page without sending it.
+fn plan_submit(html: &str, bot: &str, pick: &OppPick) -> Result<(String, Vec<(String, String)>), String> {
+    let marker = format!("name=\"{}\"", pick.field);
+    let (action, body) = find_form(html, &marker)?;
+    let setup = format!("{BASE}/game/ranklist/match/{bot}");
     let url = if action.is_empty() || action.starts_with('#') {
-        format!("{BASE}/game/ranklist/match/{bot}")
+        setup.clone()
     } else if action.starts_with("http") {
         action
-    } else {
+    } else if action.starts_with('/') {
         format!("{BASE}{action}")
+    } else {
+        let base = setup.rsplit_once('/').map(|(b, _)| b).unwrap_or(BASE);
+        format!("{base}/{action}")
     };
-    let fclose = html[f0..].find("</form>").map(|i| f0 + i).unwrap_or(html.len());
-    let inner = &html[f0..fclose];
     let mut fields: Vec<(String, String)> = vec![(pick.field.clone(), pick.id.clone())];
     let mut k = 0usize;
-    while let Some(j) = inner[k..].find("<input") {
-        let tag = &inner[k + j..(k + j + 500).min(inner.len())];
+    while let Some(j) = body[k..].find("<input") {
+        let s = k + j;
+        let tag = body.get(s..(s + 500).min(body.len())).unwrap_or("");
         let end = tag.find('>').unwrap_or(tag.len());
         let tag = &tag[..end];
-        let is_hidden = tag.contains("hidden");
-        let is_submit = tag.contains("submit");
-        if is_hidden || is_submit {
+        let typ = if let Some(t0) = tag.find("type=\"") {
+            let r2 = &tag[t0 + 6..];
+            r2[..r2.find('"').unwrap_or(r2.len())].to_string()
+        } else {
+            String::new()
+        };
+        if typ == "hidden" || typ == "submit" {
             if let Some(n0) = tag.find("name=\"") {
                 let rest = &tag[n0 + 6..];
                 if let Some(n1) = rest.find('"') {
@@ -210,8 +259,12 @@ fn submit(html: &str, jar_s: &str, bot: &str, pick: &OppPick) -> Result<String, 
                 }
             }
         }
-        k += j + 1;
+        k = s + 1;
     }
+    Ok((url, fields))
+}
+
+fn submit(url: &str, fields: &[(String, String)], jar_s: &str) -> Result<String, String> {
     let data = fields.iter().map(|(x, y)| format!("{}={}", urlenc(x), urlenc(y))).collect::<Vec<_>>().join("&");
     let body = curl(
         &format!("url = \"{url}\"\ndata = \"{data}\"\n"),
@@ -221,7 +274,9 @@ fn submit(html: &str, jar_s: &str, bot: &str, pick: &OppPick) -> Result<String, 
     if let Some(mid) = find_match_id(&body) {
         return Ok(mid);
     }
-    Err(format!("challenge submitted but no /match/<id> in the reply; Botzone answered: {}", body.chars().take(300).collect::<String>()))
+    let dump = std::env::temp_dir().join(format!("ti_bz_chal_reply_{}.html", std::process::id()));
+    let _ = std::fs::write(&dump, body.as_bytes());
+    Err(format!("no /match/<id> in the reply (full reply saved to {}; a match may already have been created — check /matches before retrying)", dump.display()))
 }
 
 pub fn run(args: &[String]) -> ExitCode {
@@ -236,11 +291,14 @@ pub fn run(args: &[String]) -> ExitCode {
 
 fn go(args: &[String]) -> Result<(), String> {
     let opp = flag(args, "--opponent").unwrap_or_else(|| "fish".into());
-    let games: usize = flag(args, "--games").and_then(|v| v.parse().ok()).unwrap_or(1).max(1);
+    let games: usize = match flag(args, "--games") {
+        Some(v) => v.parse().map_err(|_| "--games must be a number 1..=6".to_string())?,
+        None => 1,
+    };
     let bot = flag(args, "--bot").unwrap_or_else(|| OUR_BOT.into());
     let dry = args.iter().any(|a| a == "--dry-run");
     let print_setup = args.iter().any(|a| a == "--print-setup");
-    if games > 6 {
+    if games < 1 || games > 6 {
         return Err("Botzone allows at most 6 manual rankmatches per day; pass --games 1..=6".into());
     }
     let jar = Jar(std::env::temp_dir().join(format!("ti_bz_chal_{}.txt", std::process::id())));
@@ -254,11 +312,16 @@ fn go(args: &[String]) -> Result<(), String> {
         }
         let pick = resolve_opponent(&html, &opp)?;
         eprintln!("botzone-challenge: game {g}/{games}: opponent '{opp}' -> {}", pick.id);
+        let (url, fields) = plan_submit(&html, &bot, &pick)?;
         if dry {
-            eprintln!("dry run: authenticated and resolved; nothing sent");
+            eprintln!("dry run: POST {url}");
+            for (x, y) in &fields {
+                eprintln!("dry run:   {x} = {y}");
+            }
+            eprintln!("dry run: nothing sent");
             continue;
         }
-        let mid = submit(&html, &jar_s, &bot, &pick)?;
+        let mid = submit(&url, &fields, &jar_s)?;
         println!("MATCH {mid}");
     }
     Ok(())
