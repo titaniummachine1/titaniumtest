@@ -8,8 +8,8 @@ Layout on the Volume `ti-data`:   /vol/data/*.tdat|.manifest.json   packed datas
                                   /vol/nets/*.tnn                    init nets
                                   /vol/runs/<tag>/                   outputs of a run (`ti train modal fetch --tag`)
 
-Image: engine crate + nets -> dependency layer (hub Cargo.toml/lock + dummy main: bullet, flate2, CUDA build) -> hub src.
-The dependency layer is cached by Modal until Cargo.toml/Cargo.lock/engine change, so a hub source edit rebuilds only `ti`.
+Image: engine crate + nets -> dependency layer (workspace Cargo.toml/lock + 3 crate manifests + dummy mains: bullet, flate2, CUDA build) -> hub crates.
+The dependency layer is cached by Modal until Cargo.toml/Cargo.lock/engine change, so a hub source edit rebuilds only the hub binaries.
 The hub is built from a `git archive` snapshot of the committed HEAD (an edit during upload aborts the build; a run
 must map to a git ref); uncommitted changes are NOT shipped (a warning is printed).
 """
@@ -23,11 +23,11 @@ SNAP_ROOT = r"C:\gitProjects\logs\ti_snap"
 PATCH = '[patch."https://github.com/titaniummachine1/titanium-ataxx"]\ntitanium = { path = "/src/engine/crates/titanium" }\n'
 CPU = float(os.environ.get("TI_CPU", "4"))  # vCPUs of the container (loader threads); the loader may be the cap, see REVIEW_NOTES N4
 RUSTFLAGS = "-C target-cpu=x86-64-v3 -L /usr/local/cuda/lib64/stubs"
-BUILD = "cd /src/hub && CUDA_PATH=/usr/local/cuda RUSTFLAGS='%s' $HOME/.cargo/bin/cargo build --release --features cuda" % RUSTFLAGS
+BUILD = "cd /src/hub && CUDA_PATH=/usr/local/cuda RUSTFLAGS='%s' $HOME/.cargo/bin/cargo build --release --features cuda --bin ti-worker" % RUSTFLAGS
 # CPU-only build: the CUDA binary links libcuda.so.1 and cannot even start on a CPU
 # container, so game generation uses a second, CUDA-free binary. A separate target
 # dir keeps both builds cached in the image layer.
-BUILD_CPU = "cd /src/hub && CARGO_TARGET_DIR=/src/hub/target-cpu RUSTFLAGS='%s' $HOME/.cargo/bin/cargo build --release" % RUSTFLAGS
+BUILD_CPU = "cd /src/hub && CARGO_TARGET_DIR=/src/hub/target-cpu RUSTFLAGS='%s' $HOME/.cargo/bin/cargo build --release --bin ti-worker" % RUSTFLAGS
 
 
 def _snapshot():
@@ -67,17 +67,23 @@ image = (
     .add_local_file(ENGINE + r"\data\nnue\policy_main.bin", "/src/engine/data/nnue/policy_main.bin", copy=True)
     # D1520: the per-stage knob table is include_str!'d too since D1369
     .add_local_file(ENGINE + r"\data\nnue\knobs_main.txt", "/src/engine/data/nnue/knobs_main.txt", copy=True)
-    # dependency layer: only the manifest + a dummy main, so bullet/CUDA/flate2 are compiled once and cached
+    # dependency layer: only the manifests + dummy mains, so bullet/CUDA/flate2 are compiled once and cached
     .add_local_file(HUB + r"\Cargo.toml", "/src/hub/Cargo.toml", copy=True)
     .add_local_file(HUB + r"\Cargo.lock", "/src/hub/Cargo.lock", copy=True)
     .add_local_file(HUB + r"\.cargo\config.toml", "/src/hub/.cargo/config.toml", copy=True)
+    .add_local_file(HUB + r"\crates\ti\Cargo.toml", "/src/hub/crates/ti/Cargo.toml", copy=True)
+    .add_local_file(HUB + r"\crates\ti-worker\Cargo.toml", "/src/hub/crates/ti-worker/Cargo.toml", copy=True)
+    .add_local_file(HUB + r"\crates\ti-common\Cargo.toml", "/src/hub/crates/ti-common/Cargo.toml", copy=True)
     .run_commands(
-        "mkdir -p /src/hub/src && echo 'fn main(){}' > /src/hub/src/main.rs",
+        "mkdir -p /src/hub/crates/ti/src /src/hub/crates/ti-worker/src /src/hub/crates/ti-common/src"
+        " && echo 'fn main(){}' > /src/hub/crates/ti/src/main.rs"
+        " && echo 'fn main(){}' > /src/hub/crates/ti-worker/src/main.rs"
+        " && echo '' > /src/hub/crates/ti-common/src/lib.rs",
         BUILD,
-        "rm -rf /src/hub/src /src/hub/target/release/ti /src/hub/target/release/deps/ti-* /src/hub/target/release/.fingerprint/titanium-hub-*",
+        "rm -rf /src/hub/crates /src/hub/target/release/ti* /src/hub/target/release/deps/ti* /src/hub/target/release/.fingerprint/ti*",
     )
-    .add_local_dir(HUB + r"\src", "/src/hub/src", copy=True)
-    .run_commands(BUILD + " && cp target/release/ti /usr/local/bin/ti-cuda" + " && " + BUILD_CPU + " && cp target-cpu/release/ti /usr/local/bin/ti")
+    .add_local_dir(HUB + r"\crates", "/src/hub/crates", copy=True)
+    .run_commands(BUILD + " && cp target/release/ti-worker /usr/local/bin/ti-cuda" + " && " + BUILD_CPU + " && cp target-cpu/release/ti-worker /usr/local/bin/ti")
 )
 vol = modal.Volume.from_name("ti-data", create_if_missing=True)
 app = modal.App("ti-train", image=image)

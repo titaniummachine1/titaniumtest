@@ -52,7 +52,6 @@ mod smallnet;
 mod snarch;
 mod bzupload;
 mod botzone;
-mod botzchal;
 
 use sprt::{SprtTally, SprtVerdict};
 mod hash;
@@ -378,7 +377,6 @@ fn main() -> ExitCode {
         TiCommand::PolicyRl { args } => arm!(&args, "policy-rl", policy2::run_rl(&args)),
         TiCommand::BotzoneUpload { args } => arm!(&args, "botzone-upload", bzupload::run(&args)),
         TiCommand::Botzone { args } => arm!(&args, "botzone", botzone::run_botzone(&args)),
-        TiCommand::BotzoneChallenge { args } => arm!(&args, "botzone-challenge", botzchal::run(&args)),
         TiCommand::Analyze { args } => arm!(&args, "analyze", games::run_analyze(&args)),
         TiCommand::Gen { args } => arm!(&args, "gen", gen::run_gen(&args)),
         TiCommand::GenFingerprint { args } => arm!(&args, "gen-fingerprint", run_gen_fingerprint(&args)),

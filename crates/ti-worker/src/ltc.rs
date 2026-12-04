@@ -315,7 +315,7 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     // before the multi-GB parse, instead of dying after minutes of startup work.
     // Preflight is zero-write: the out dir itself is created here, on the real
     // execution path, only after preflight passes.
-    if let Err(e) = titanium_hub::ticore::preflight_check(&[std::path::Path::new(&targets)], std::path::Path::new(&out)) {
+    if let Err(e) = ti_common::ticore::preflight_check(&[std::path::Path::new(&targets)], std::path::Path::new(&out)) {
         return Err(e);
     }
     if let Some(parent) = std::path::Path::new(&out).parent() {

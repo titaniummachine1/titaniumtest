@@ -1,4 +1,4 @@
-//! `titanium_hub::ticore` — shared typed core for the `ti` hub (D2005 Phase 0).
+//! `ti_common::ticore` — shared typed core for the `ti` hub (D2005 Phase 0).
 //!
 //! Phase 0 scope is deliberately narrow: deterministic primitives (`splitmix64`),
 //! a content-addressed `SemanticSpec` / `ConfigHash`, minimal `JobManifest` /

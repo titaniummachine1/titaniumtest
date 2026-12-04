@@ -311,7 +311,7 @@ pub fn announce(cmd: &str, exp: &Option<String>) {
 /// User 2026-11-16 ("the hub always pulls the latest main and rebuilds itself if its build is stale before generation
 /// or relabelling"): called by the STANDARD path when the identity check fails. Steps: (1) `git fetch origin` in the
 /// main checkout and fast-forward it to origin/main (refused if that checkout has tracked changes or cannot ff);
-/// (2) rebuild this hub against it (`cargo build` in the hub's own source folder, target_main); (3) re-run the SAME
+/// (2) rebuild this hub against it (`cargo build` at the workspace root, target_main, BOTH bins ti + ti-worker); (3) re-run the SAME
 /// command with the new binary and exit with its code. Never returns on success. A second failure after a rebuild is
 /// a hard refusal (env TI_SELF_REBUILT guards the loop).
 pub fn rebuild_and_rerun(cmd: &str, why: &str) -> Result<(), String> {
@@ -339,27 +339,43 @@ pub fn rebuild_and_rerun(cmd: &str, why: &str) -> Result<(), String> {
         return Err(format!("{cmd}: {} is not on branch main. Refusing.", main_wt.display()));
     }
     git(&["merge", "--ff-only", "-q", "origin/main"])?;
-    let hub_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let exe_rel = "target_main/x86_64-pc-windows-gnu/release/ti.exe";
-    let new_exe = hub_dir.join(exe_rel);
-    // Windows: a running exe cannot be overwritten but can be renamed; move it aside if this process IS that file.
-    if let Ok(me) = std::env::current_exe() {
-        if me.canonicalize().ok() == new_exe.canonicalize().ok() && new_exe.exists() {
-            let aside = new_exe.with_extension(format!("exe.old-{}", std::process::id()));
-            std::fs::rename(&new_exe, &aside).map_err(|e| format!("{cmd}: cannot move the running ti aside: {e}"))?;
+    // Stage 2 split (D2104): the workspace root is two levels above this crate's
+    // manifest dir (crates/ti-worker); target_main lives at the root, and BOTH
+    // binaries (ti + ti-worker) are rebuilt so self-update never re-execs stale code.
+    let manifest_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+    let hub_dir = manifest_dir
+        .ancestors()
+        .nth(2)
+        .map(|p| p.to_path_buf())
+        .unwrap_or(manifest_dir);
+    let exe_rel = "target_main/x86_64-pc-windows-gnu/release";
+    let ti_exe = hub_dir.join(exe_rel).join("ti.exe");
+    let worker_exe = hub_dir.join(exe_rel).join("ti-worker.exe");
+    // Windows: a running exe cannot be overwritten but can be renamed; move aside
+    // whichever of our two binaries this process IS.
+    let me = std::env::current_exe().ok();
+    for exe in [&ti_exe, &worker_exe] {
+        let is_me = me.as_ref().and_then(|m| m.canonicalize().ok())
+            == exe.canonicalize().ok();
+        if is_me && exe.exists() {
+            let aside = exe.with_extension(format!("exe.old-{}", std::process::id()));
+            std::fs::rename(exe, &aside)
+                .map_err(|e| format!("{cmd}: cannot move the running {} aside: {e}", exe.display()))?;
         }
     }
     let path = format!(r"C:\msys64\ucrt64\bin;{}", std::env::var("PATH").unwrap_or_default());
     let st = Command::new("cargo")
-        .args(["build", "--release", "--bin", "ti", "--target", "x86_64-pc-windows-gnu", "--target-dir", "target_main"])
+        .args(["build", "--release", "--bin", "ti", "--bin", "ti-worker", "--target", "x86_64-pc-windows-gnu", "--target-dir", "target_main"])
         .current_dir(&hub_dir)
         .env("PATH", path)
         .status()
         .map_err(|e| format!("{cmd}: cargo: {e}"))?;
-    if !st.success() || !new_exe.exists() {
-        return Err(format!("{cmd}: rebuilding ti failed; nothing was generated"));
+    if !st.success() || !ti_exe.exists() || !worker_exe.exists() {
+        return Err(format!("{cmd}: rebuilding ti + ti-worker failed; nothing was generated"));
     }
-    eprintln!("{cmd}: rebuilt {} against main {}; re-running the same command", new_exe.display(), git(&["rev-parse", "--short=8", "HEAD"])?);
-    let st = Command::new(&new_exe).args(std::env::args().skip(1)).env("TI_SELF_REBUILT", "1").status().map_err(|e| e.to_string())?;
+    eprintln!("{cmd}: rebuilt {} + {} against main {}; re-running the same command", ti_exe.display(), worker_exe.display(), git(&["rev-parse", "--short=8", "HEAD"])?);
+    // Re-exec whichever binary this process is (fallback: ti-worker).
+    let rerun: &std::path::Path = me.as_ref().map(|m| m.as_path()).unwrap_or(&worker_exe);
+    let st = Command::new(rerun).args(std::env::args().skip(1)).env("TI_SELF_REBUILT", "1").status().map_err(|e| e.to_string())?;
     std::process::exit(st.code().unwrap_or(1));
 }

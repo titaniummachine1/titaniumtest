@@ -1985,6 +1985,35 @@ dependencies = [
 ]
 
 [[package]]
+name = "ti"
+version = "0.1.0"
+dependencies = [
+ "clap",
+]
+
+[[package]]
+name = "ti-common"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+]
+
+[[package]]
+name = "ti-worker"
+version = "0.1.0"
+dependencies = [
+ "bullet-compiler",
+ "bullet-gpu",
+ "bullet-trainer",
+ "clap",
+ "flate2",
+ "serde_json",
+ "ti-common",
+ "titanium",
+ "turso",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2028,20 +2057,6 @@ dependencies = [
 [[package]]
 name = "titanium"
 version = "0.1.0"
-
-[[package]]
-name = "titanium-hub"
-version = "0.1.0"
-dependencies = [
- "bullet-compiler",
- "bullet-gpu",
- "bullet-trainer",
- "clap",
- "flate2",
- "serde_json",
- "titanium",
- "turso",
-]
 
 [[package]]
 name = "tracing"
