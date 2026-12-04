@@ -231,14 +231,8 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     let nodes = unsafe_fixed.or(explicit_nodes).unwrap_or_else(|| crate::genguard::standard().nodes);
     if use_armd {
         eprintln!("gen: {}", crate::armlabel::WHY_ARMD);
-        // D2078 (user order: maximum-quality labels, SAME setup for moves AND labels):
-        // SmallNet futility OFF for the whole gen process. Move selection and armD
-        // labeling share the unpruned search, so the played move is always the best
-        // move OF the eval that labels it — no pruned-vs-clean mismatch for training
-        // ("never accidentally play a stronger move than the label endorses").
-        // Process-wide switch, read fresh at every search start (root.rs); nothing
-        // in this process turns it back on. armlabel.rs untouched (D1986 freeze holds).
-        titanium::search::set_fut_sn(false);
+        // NOTE (D2086): the D2078 fut-off switch lives AFTER the identity block
+        // below — the main-engine identity check compares at bundled defaults.
     } else if explicit_nodes.is_some() {
         eprintln!("gen: WARNING: explicit --nodes selects the legacy fixed-budget labeler (deprecated); default is armD greedy-regret — silence this with --unsafe-fixed-nodes N");
     } else {
@@ -302,6 +296,20 @@ pub fn run_gen(args: &[String]) -> ExitCode {
             None
         }
     };
+    // D2078 (+GLM D2086: the identity check above MUST run at bundled defaults —
+    // it compares in-process node counts against a main serve child with futility
+    // ON; flipping the switch earlier makes every check fail into rebuild_and_rerun).
+    // From here on, moves AND armD labels share SmallNet-prune-free search.
+    if use_armd {
+        titanium::search::set_smallnet_child_prune(false);
+    }
+    assert!(
+        !use_armd || !titanium::search::smallnet_child_prune_enabled(),
+        "ti gen armD requires smallnet_child_prune OFF (SmallNet ON poisons training labels)"
+    );
+    if use_armd {
+        eprintln!("search_config: smallnet_child_prune=OFF (full BigNet child eval; LMR/NMP active)");
+    }
     let node_limit = Some(nodes);
     let default_threads = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(2).clamp(1, 6) as u64;
     let threads = crate::flag_u64(args, "--threads").unwrap_or(default_threads).max(1) as usize;

@@ -38,7 +38,7 @@ use titanium::{Board, Move, MoveList};
 pub const POLICY_ID: &str = "armD_greedy";
 
 /// Startup banner. Printed by every command that labels with armD.
-pub const WHY_ARMD: &str = "label policy = armD greedy-regret WDL-calibrated (D1827 + D1979 + D1982 + D1984: K_SEARCH=180.0 fitted armD scale, H_d same-scale |P180(v_d)-P180(E_pv)|, R0_saturated gated tail-0.02 + static side + H_d<=0.05 with mates excluded, mate check first, R1_quiet d_min(e<=23)=4 else 2, R3_horizon rollback, d>=2 floor, flat 40k fuse, cap min(10,e+2); 100% non-mate retention: mates go to proof pipeline, never dropped)";
+pub const WHY_ARMD: &str = "label policy = armD greedy-regret WDL-calibrated (D1827 + D1979 + D1982 + D1984: K_SEARCH=180.0 fitted armD scale, H_d same-scale |P180(v_d)-P180(E_pv)|, R0_saturated gated tail-0.02 + static side + H_d<=0.05 with mates excluded, mate check first, R1_quiet d_min(e<=23)=4 else 2, R3_horizon rollback, d>=2 floor, flat 40k fuse, cap min(10,e+2); 100% non-mate retention: mates go to proof pipeline, never dropped) [SmallNet futility OFF for labels+gen moves, D2078]";
 
 // ---------------------------------------------------------------------------
 // Canonical WDL scales (D1944 head-to-head fit + D1970 per-empties regime table).
@@ -58,7 +58,7 @@ const PROVEN_CP: i32 = 98_000;
 /// just +-246cp and H_d tripped on 36cp gaps near 0, freezing midgame tactics).
 /// v_d and E_pv(d) share v29's leaf cp scale, so BOTH go through this scale.
 /// (K_STATIC_LUT stays the fitted per-empties regime table; the rules below use the
-/// shared scale so exact search-vs-leaf agreement gives H_d = 0.0.)
+/// shared scale so search-vs-leaf agreement with SmallNet child-prune OFF gives H_d = 0.0.)
 pub const K_SEARCH: f64 = 180.0;
 /// Static-eval WDL scale per empties e=0..49: D1970 kVS table verbatim.
 pub const K_STATIC_LUT: [f64; 50] = [
