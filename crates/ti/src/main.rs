@@ -12,11 +12,13 @@ fn worker_exe() -> std::path::PathBuf {
     if let Ok(me) = std::env::current_exe() {
         if let Some(dir) = me.parent() {
             #[cfg(windows)]
-            let cand = dir.join("ti-worker.exe");
+            let names = [dir.join("ti-worker.exe"), dir.join("../release/ti-worker.exe")];
             #[cfg(not(windows))]
-            let cand = dir.join("ti-worker");
-            if cand.exists() {
-                return cand;
+            let names = [dir.join("ti-worker"), dir.join("../release/ti-worker")];
+            for cand in names {
+                if cand.exists() {
+                    return cand;
+                }
             }
         }
     }
@@ -65,8 +67,16 @@ fn main() -> ExitCode {
         return botzchal::run(rest);
     }
     if sub.is_empty() || sub == "-h" || sub == "--help" || sub == "help" {
-        print!("{}", router_help());
-        return ExitCode::SUCCESS;
+        // The full subcommand list lives in the worker's clap help (D2109);
+        // the router itself only owns `botzone-challenge`.
+        let exe = worker_exe();
+        match std::process::Command::new(&exe).arg("--help").status() {
+            Ok(st) => return ExitCode::from(st.code().unwrap_or(1) as u8),
+            Err(_) => {
+                print!("{}", router_help());
+                return ExitCode::SUCCESS;
+            }
+        }
     }
     let exe = worker_exe();
     match std::process::Command::new(&exe).args(&argv[1..]).status() {

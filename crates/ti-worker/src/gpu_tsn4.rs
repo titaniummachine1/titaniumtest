@@ -1,6 +1,6 @@
 //! CUDA/Bullet training graph for the TSN4 3-head value+spread net (`ti train tsn4 --backend cuda`, Modal Step 1).
 //!
-//! Mirrors `titaniumtest/src/gpu_tsn3.rs` structure 1:1, adapted to the TSN4 spec (D1891 + Step-0 order):
+//! Cubic-trainer structure, adapted to the TSN4 spec (D1891 + Step-0 order):
 //! - 3 heads `(v_mid, d_lo, d_hi)` with `v_lo = v_mid - softplus(d_lo)`, `v_hi = v_mid + softplus(d_hi)`;
 //!   softplus is the stabilized `relu(x) + ln(1 + exp(-|x|))` (never raw `ln(1+exp(x))`, which overflows f32 past 88.7).
 //! - shared-base + bucket residual head `W_{h,b} = S_h + D_{h,b}` (graph's `S` and `D` affines);

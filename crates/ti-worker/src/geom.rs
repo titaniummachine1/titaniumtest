@@ -16,16 +16,18 @@ pub const POS_REC_BYTES: usize = 25;
 
 /// Image of square (x, y) under symmetry k of the dihedral group D4,
 /// parameterized by board edge length N. Mode order matches
-/// `mapper::square_map` exactly (verified by the test below).
+/// `mapper::square_map` exactly (verified by the test below): mapper indexes
+/// squares row-major as r*7+c with r=y, c=x, so its modes read
+/// (nr,nc)->(x',y') as below.
 pub fn sym<const N: usize>(k: usize, x: i32, y: i32) -> (i32, i32) {
     let n = N as i32 - 1;
     match k {
         0 => (x, y),
-        1 => (y, n - x),
+        1 => (n - y, x),
         2 => (n - x, n - y),
-        3 => (n - y, x),
-        4 => (x, n - y),
-        5 => (n - x, y),
+        3 => (y, n - x),
+        4 => (n - x, y),
+        5 => (x, n - y),
         6 => (y, x),
         _ => (n - y, n - x),
     }
@@ -77,5 +79,37 @@ mod tests {
             seen.insert(transform_bb(bb, k));
         }
         assert_eq!(seen.len(), 8);
+    }
+    #[test]
+    fn every_symmetry_is_a_bijection_on_49_squares() {
+        for k in 0..8 {
+            let mut seen = std::collections::HashSet::new();
+            for sq in 0..49 {
+                let (x, y) = sym::<BOARD_N>(k, (sq % 7) as i32, (sq / 7) as i32);
+                assert!((0..7).contains(&x) && (0..7).contains(&y), "k {k} sq {sq} out of range");
+                seen.insert(y * 7 + x);
+            }
+            assert_eq!(seen.len(), 49, "k {k} is not a permutation");
+        }
+    }
+    #[test]
+    fn symmetries_compose_within_the_group() {
+        // closure: any two symmetries composed equal some single symmetry
+        let bb = (1u64 << 1) | (1u64 << 10) | (1u64 << 33);
+        for a in 0..8 {
+            for b in 0..8 {
+                let ab = transform_bb(transform_bb(bb, a), b);
+                assert!((0..8).any(|k| transform_bb(bb, k) == ab), "compose {a} then {b}");
+            }
+        }
+    }
+    #[test]
+    fn identity_and_involution_spot_checks() {
+        let bb = (1u64 << 5) | (1u64 << 17) | (1u64 << 40);
+        assert_eq!(transform_bb(bb, 0), bb);
+        // flips and the half-turn are involutions (quarter-turns 1 and 3 are not)
+        for k in [2, 4, 5, 6, 7] {
+            assert_eq!(transform_bb(transform_bb(bb, k), k), bb, "k {k} not an involution");
+        }
     }
 }

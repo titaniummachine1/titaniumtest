@@ -3180,6 +3180,19 @@ pub fn run_bestmove(args: &[String]) -> ExitCode {
 mod tests {
     use super::*;
 
+    #[test]
+    fn legacy_ltc_labels_blocked_without_override() {
+        assert!(legacy_labels_blocked(1, &None, false));
+        assert!(legacy_labels_blocked(250, &None, false));
+        assert!(!legacy_labels_blocked(0, &None, false));
+    }
+    #[test]
+    fn legacy_ltc_labels_pass_with_experiment_or_explicit_override() {
+        assert!(!legacy_labels_blocked(7, &Some("exp1".into()), false));
+        assert!(!legacy_labels_blocked(7, &None, true));
+        assert!(!legacy_labels_blocked(0, &Some("exp1".into()), true));
+    }
+
     /// Deterministic legal game from the start position: (positions before each move, moves as UAI text).
     fn play(max_plies: usize, stop_at_pass: bool) -> (Vec<Board>, Vec<String>, Board) {
         let mut b = Board::start();
@@ -3565,6 +3578,14 @@ pub fn run_patch(args: &[String]) -> ExitCode {
     }
 }
 
+/// D2112 sink guard: `ltc-merge` hard-refuses legacy fixed-budget label files
+/// (tier=LTC, non-armD rows) unless explicitly overridden with `--experiment`
+/// or `--allow-legacy-relabel`. Defends at the sink: CLI flag gates alone leak
+/// (`--nodes N --proof-out dummy`, `--ms`, `--tier`). armD (ARMD tier) always passes.
+pub(crate) fn legacy_labels_blocked(n_legacy_ltc: u64, exp: &Option<String>, allow_legacy: bool) -> bool {
+    n_legacy_ltc > 0 && exp.is_none() && !allow_legacy
+}
+
 /// D1695 (user order 2026-11-25): `ti data ltc-merge` — the separate merge step `ti ltc` documents (D1618).
 /// `--labels F.tsv` = `ti ltc` output. Every base row whose side-to-move-first position (`pos_key(occ0, occ1, 0)`, the
 /// same join `ti keyjoin` uses) carries a label gets cp = the LTC score and relabel_src = 5 (= LTC). cp5k, proof_kind,
@@ -3590,6 +3611,8 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
     }
     let limit = crate::flag_u64(args, "--limit").unwrap_or(u64::MAX);
     let expect_rows = crate::flag_u64(args, "--expect-rows");
+    let exp = crate::genguard::experiment(args);
+    let allow_legacy = crate::has_flag(args, "--allow-legacy-relabel");
     let tdat = |s: &str| if s.ends_with(".tdat") { s.to_string() } else { format!("{s}.tdat") };
     let r = || -> Result<String, String> {
         let path = tdat(&base);
@@ -3613,8 +3636,8 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
         // labels -> one score per position key; mate scores (the |cp| >= 98000 proof sentinel) are never labels
         let txt = fs::read_to_string(&labels).map_err(|e| format!("{labels}: {e}"))?;
         let mut map: HashMap<u64, i32> = HashMap::new();
-        let (mut n_lines, mut n_mate, mut n_dup, mut n_bad, mut n_stc_tag, mut n_nodes_samp, mut n_stc_nodes, mut n_armd) =
-            (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        let (mut n_lines, mut n_mate, mut n_dup, mut n_bad, mut n_stc_tag, mut n_nodes_samp, mut n_stc_nodes, mut n_armd, mut n_legacy_ltc) =
+            (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
         for line in txt.lines().skip(1).take(limit.min(usize::MAX as u64) as usize) {
             n_lines += 1;
             let c: Vec<&str> = line.split('\t').collect();
@@ -3629,6 +3652,8 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
             let is_armd = tier.eq_ignore_ascii_case("ARMD");
             if is_armd {
                 n_armd += 1;
+            } else if tier.eq_ignore_ascii_case("LTC") {
+                n_legacy_ltc += 1;
             }
             if (c.len() >= 13 && c[12].eq_ignore_ascii_case("STC")) || (c.len() >= 10 && c[9].eq_ignore_ascii_case("STC")) {
                 n_stc_tag += 1;
@@ -3670,6 +3695,11 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
         if n_stc_tag > 0 || (n_nodes_samp >= 50 && n_stc_nodes * 2 > n_nodes_samp) {
             return Err(format!(
                 "{labels} contains STC labels (stc_tag={n_stc_tag}, sub-100k-node rows={n_stc_nodes}/{n_nodes_samp}); refusing ltc-merge (never mix STC into relabel_src=5 LTC!)"
+            ));
+        }
+        if legacy_labels_blocked(n_legacy_ltc, &exp, allow_legacy) {
+            return Err(format!(
+                "{labels} contains {n_legacy_ltc} legacy fixed-budget (tier=LTC, non-armD) labels; refusing ltc-merge (never mix legacy labels into relabel_src=5 LTC!). Pass --allow-legacy-relabel (or --experiment NAME) to override deliberately"
             ));
         }
         // D1695 guard: no usable label position may exist inside the held-out tail

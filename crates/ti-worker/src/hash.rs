@@ -78,6 +78,9 @@ pub fn file_label(path: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Local hex: sha256 THEN format (NOT raw-byte hex — that lives in
+    /// `ti_common::flags::hex`). A prior sweep step wrongly unified the two
+    /// and the fips test caught it; keep both, separated by module.
     fn hex(d: &[u8]) -> String {
         sha256(d).iter().map(|b| format!("{b:02x}")).collect()
     }

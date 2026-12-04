@@ -294,6 +294,24 @@ fn parse_info(l: &str) -> Info {
     Info { depth, cp, mate, nodes, pv }
 }
 
+/// D2112 (tightened GLM option): legacy serve-based labeling is experiment-only,
+/// with one exemption — an explicit `--nodes` on a proof hunt (D22: `--pv-out` /
+/// `--proof-out` present) keeps working without `--experiment`.
+pub(crate) fn legacy_labeller_blocked(
+    unsafe_fixed: Option<u64>,
+    explicit_nodes: Option<u64>,
+    proof_hunt: bool,
+    exp: &Option<String>,
+) -> bool {
+    if exp.is_some() {
+        return false;
+    }
+    if unsafe_fixed.is_some() {
+        return true;
+    }
+    explicit_nodes.is_some() && !proof_hunt
+}
+
 fn run_targets(args: &[String]) -> Result<(), String> {
     let f = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let n = |k: &str, d: u64| -> u64 { f(k).and_then(|v| v.parse().ok()).unwrap_or(d) };
@@ -338,6 +356,10 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         && nodes_lim.is_none()
         && f("--tier").is_none()
         && pv_out.is_none();
+    let exp = crate::genguard::experiment(args);
+    if legacy_labeller_blocked(unsafe_fixed, nodes_lim, pv_out.is_some() || proof_out.is_some(), &exp) {
+        return Err("ltc: legacy serve-based labeling (--unsafe-fixed-nodes, or --nodes without proof-hunt flags) requires --experiment NAME (standard path always uses armD; D22 proof hunts pass --pv-out/--proof-out)".into());
+    }
     if use_armd {
         eprintln!("ltc: {}", crate::armlabel::WHY_ARMD);
         eprintln!("ltc: label policy = armD greedy-regret (D24 default, shared with ti gen); to use the legacy serve path pass --unsafe-fixed-nodes N (or explicit --ms/--nodes/--tier/--pv-out)");
@@ -917,4 +939,26 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod gating_tests {
+    use super::legacy_labeller_blocked;
+    #[test]
+    fn unsafe_fixed_always_needs_experiment() {
+        assert!(legacy_labeller_blocked(Some(5000), None, false, &None));
+        assert!(legacy_labeller_blocked(Some(5000), None, true, &None));
+        assert!(!legacy_labeller_blocked(Some(5000), None, false, &Some("x".into())));
+    }
+    #[test]
+    fn bare_nodes_needs_experiment_without_proof_flags() {
+        assert!(legacy_labeller_blocked(None, Some(100_000), false, &None));
+        assert!(!legacy_labeller_blocked(None, Some(100_000), false, &Some("x".into())));
+    }
+    #[test]
+    fn nodes_with_proof_flags_passes_without_experiment() {
+        // D22 proof hunts: --nodes + --pv-out/--proof-out keep working.
+        assert!(!legacy_labeller_blocked(None, Some(100_000), true, &None));
+        assert!(!legacy_labeller_blocked(None, None, false, &None));
+    }
 }

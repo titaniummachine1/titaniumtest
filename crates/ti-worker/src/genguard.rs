@@ -250,7 +250,7 @@ pub fn require_main_engine(cmd: &str) -> Result<EngineId, String> {
             result = Err(format!(
                 "{cmd}: REFUSED (LAWS A12, D927): the engine linked into this ti binary is NOT the current main {} \
                  (position {i}: main exe {:?} nodes / best {main_best}, this binary {} nodes / best {mine_best}). \
-                 Rebuild ti against a clean checkout of origin/main (titaniumtest/.cargo/config.toml patch -> mainpromo-ataxx at origin/main).",
+                 Rebuild ti against a clean checkout of origin/main (hub-tsn4/.cargo/config.toml patch -> mainpromo-ataxx at origin/main).",
                 main.commit, main_nodes, r.nodes
             ));
             break;

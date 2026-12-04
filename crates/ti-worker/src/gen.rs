@@ -178,6 +178,17 @@ struct Counters {
     armd_reasons: Mutex<HashMap<&'static str, u64>>,
 }
 
+/// D2112 (tightened GLM option): fixed-budget labeling is experiment-only.
+/// The standard path always uses armD; `--unsafe-fixed-nodes` or an explicit
+/// `--nodes` without `--experiment` is a hard refusal, not a warning.
+pub(crate) fn fixed_budget_needs_experiment(
+    unsafe_fixed: Option<u64>,
+    explicit_nodes: Option<u64>,
+    exp: &Option<String>,
+) -> bool {
+    (unsafe_fixed.is_some() || explicit_nodes.is_some()) && exp.is_none()
+}
+
 pub fn run_gen(args: &[String]) -> ExitCode {
     let Some(out) = crate::flag_str(args, "--out") else {
         eprintln!("usage: ti gen --out STEM [--games 500] [--unsafe-fixed-nodes N] [--threads auto] [--seq-dag DB] [--src NAME] [--book FILE] [--book0 N] [--stop-file PATH (default: STOP in the --out folder)] [--label-dump FILE]");
@@ -229,6 +240,10 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     let explicit_nodes = crate::flag_u64(args, "--nodes");
     let use_armd = unsafe_fixed.is_none() && explicit_nodes.is_none();
     let nodes = unsafe_fixed.or(explicit_nodes).unwrap_or_else(|| crate::genguard::standard().nodes);
+    if fixed_budget_needs_experiment(unsafe_fixed, explicit_nodes, &exp) {
+        eprintln!("gen: --unsafe-fixed-nodes / --nodes select the legacy fixed-budget labeler, which is EXPERIMENT-ONLY (pass --experiment NAME); the standard path always uses armD");
+        return ExitCode::FAILURE;
+    }
     if use_armd {
         eprintln!("gen: {}", crate::armlabel::WHY_ARMD);
         // NOTE (D2086): the D2078 fut-off switch lives AFTER the identity block
@@ -746,5 +761,22 @@ mod gen_mate_guard_tests {
             ..SearchResult::default()
         };
         assert_eq!(safe_gen_score(&r), enc_score(-(MATE - 3)));
+    }
+}
+
+#[cfg(test)]
+mod fixed_budget_gating_tests {
+    use super::fixed_budget_needs_experiment;
+    #[test]
+    fn unsafe_fixed_and_nodes_need_experiment() {
+        assert!(fixed_budget_needs_experiment(Some(5000), None, &None));
+        assert!(fixed_budget_needs_experiment(None, Some(5000), &None));
+        assert!(fixed_budget_needs_experiment(Some(5000), Some(5000), &None));
+    }
+    #[test]
+    fn experiment_unlocks_and_armd_needs_nothing() {
+        assert!(!fixed_budget_needs_experiment(Some(5000), None, &Some("x".into())));
+        assert!(!fixed_budget_needs_experiment(None, Some(5000), &Some("x".into())));
+        assert!(!fixed_budget_needs_experiment(None, None, &None));
     }
 }
