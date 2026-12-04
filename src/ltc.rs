@@ -213,7 +213,9 @@ struct Uai {
 impl Uai {
     fn spawn(ti: &str) -> Result<Uai, String> {
         let mut child = Command::new(ti)
-            .args(["serve", "--bz"])
+            // D2078: maximum-quality labels — the legacy serve labeling path also
+            // runs unpruned (the engine CLI already accepts --no-fut-sn).
+            .args(["serve", "--bz", "--no-fut-sn"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null())
@@ -593,6 +595,15 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     };
     let t0 = std::time::Instant::now();
     let nn: &'static titanium::nnue::Nnue = titanium::nnue::Nnue::bundled_static();
+    // D2078 (user order: maximum-quality labels): SmallNet futility OFF for ALL
+    // in-process armD labeling. Process-wide switch, read fresh at every search
+    // start (root.rs); set once here before threads spawn (happens-before via
+    // scope), never toggled back in this process — every in-process search below
+    // IS a label. Spawned `ti serve` children (non-armD path) keep their own
+    // default. armlabel.rs itself untouched (D1986 freeze holds).
+    if use_armd {
+        titanium::search::set_fut_sn(false);
+    }
     std::thread::scope(|s| {
         for _ in 0..threads {
             s.spawn(|| {

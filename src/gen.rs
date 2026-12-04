@@ -231,6 +231,14 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     let nodes = unsafe_fixed.or(explicit_nodes).unwrap_or_else(|| crate::genguard::standard().nodes);
     if use_armd {
         eprintln!("gen: {}", crate::armlabel::WHY_ARMD);
+        // D2078 (user order: maximum-quality labels, SAME setup for moves AND labels):
+        // SmallNet futility OFF for the whole gen process. Move selection and armD
+        // labeling share the unpruned search, so the played move is always the best
+        // move OF the eval that labels it — no pruned-vs-clean mismatch for training
+        // ("never accidentally play a stronger move than the label endorses").
+        // Process-wide switch, read fresh at every search start (root.rs); nothing
+        // in this process turns it back on. armlabel.rs untouched (D1986 freeze holds).
+        titanium::search::set_fut_sn(false);
     } else if explicit_nodes.is_some() {
         eprintln!("gen: WARNING: explicit --nodes selects the legacy fixed-budget labeler (deprecated); default is armD greedy-regret — silence this with --unsafe-fixed-nodes N");
     } else {
