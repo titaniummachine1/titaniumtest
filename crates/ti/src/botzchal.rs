@@ -149,12 +149,14 @@ fn resolve_opponent(html: &str, name: &str) -> Result<OppPick, String> {
     Err(format!("opponent '{name}' not found (with selectable row) on the setup page; rerun with --print-setup to extend the parser"))
 }
 
-fn find_match_id(s: &str) -> Option<String> {
+/// First `/match/<24+-hex>` id in order, skipping `exclude` (bot ids appear in
+/// page links like `/game/ranklist/match/<botid>` and must never count as matches).
+fn find_match_id(s: &str, exclude: &[&str]) -> Option<String> {
     let mut k = 0usize;
     while let Some(j) = s[k..].find("/match/") {
         let rest = &s[k + j + "/match/".len()..];
         let id: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).take(64).collect();
-        if id.len() >= 20 {
+        if id.len() >= 20 && !exclude.contains(&id.as_str()) {
             return Some(id);
         }
         k += j + 1;
@@ -166,7 +168,7 @@ fn find_match_id(s: &str) -> Option<String> {
             let rest = &s[k + j + key.len()..];
             let rest = rest.trim_start_matches(|c: char| c == ':' || c == '"' || c == '\'' || c == ' ');
             let id: String = rest.chars().take_while(|c| c.is_ascii_hexdigit()).take(64).collect();
-            if id.len() >= 20 {
+            if id.len() >= 20 && !exclude.contains(&id.as_str()) {
                 return Some(id);
             }
             k += j + 1;
@@ -204,6 +206,28 @@ fn find_form<'a>(html: &'a str, marker: &str) -> Result<(String, &'a str), Strin
     Err(format!("no <form> containing {marker} on the setup page; rerun with --print-setup and extend the parser"))
 }
 
+/// Value of the `<input name="NAME" ...>` tag inside a form body (its
+/// `value="..."`, defaulting to `"true"` for valueless checked boxes).
+fn input_value(body: &str, name: &str) -> Option<String> {
+    let marker = format!("name=\"{name}\"");
+    let mut k = 0usize;
+    while let Some(j) = body[k..].find("<input") {
+        let s = k + j;
+        let tag = body.get(s..(s + 500).min(body.len())).unwrap_or("");
+        let end = tag.find('>').unwrap_or(tag.len());
+        let tag = &tag[..end];
+        if tag.contains(&marker) {
+            if let Some(v0) = tag.find("value=\"") {
+                let rest = &tag[v0 + 7..];
+                return Some(rest[..rest.find('"').unwrap_or(rest.len())].to_string());
+            }
+            return Some("true".to_string());
+        }
+        k = s + 1;
+    }
+    None
+}
+
 /// Build the challenge POST (URL + fields) from the setup page without sending it.
 fn plan_submit(html: &str, bot: &str, pick: &OppPick) -> Result<(String, Vec<(String, String)>), String> {
     let marker = format!("name=\"{}\"", pick.field);
@@ -219,7 +243,20 @@ fn plan_submit(html: &str, bot: &str, pick: &OppPick) -> Result<(String, Vec<(St
         let base = setup.rsplit_once('/').map(|(b, _)| b).unwrap_or(BASE);
         format!("{base}/{action}")
     };
-    let mut fields: Vec<(String, String)> = vec![(pick.field.clone(), pick.id.clone())];
+    let mut fields: Vec<(String, String)> = vec![(
+        pick.field.clone(),
+        input_value(body, &pick.field).unwrap_or_else(|| "true".into()),
+    )];
+    // Our own bot's row is pre-selected (disabled + checked) on the page; a real
+    // browser submit includes it, and the server rejects the challenge without it
+    // ("Your own bot is not in the list"). Include it explicitly, challenger first.
+    fields.insert(
+        0,
+        (
+            bot.to_string(),
+            input_value(body, bot).unwrap_or_else(|| "true".into()),
+        ),
+    );
     let mut k = 0usize;
     while let Some(j) = body[k..].find("<input") {
         let s = k + j;
@@ -237,7 +274,7 @@ fn plan_submit(html: &str, bot: &str, pick: &OppPick) -> Result<(String, Vec<(St
                 let rest = &tag[n0 + 6..];
                 if let Some(n1) = rest.find('"') {
                     let nm = &rest[..n1];
-                    if nm != pick.field {
+                    if nm != pick.field && nm != bot {
                         let val = if let Some(v0) = tag.find("value=\"") {
                             let r2 = &tag[v0 + 7..];
                             r2[..r2.find('"').unwrap_or(r2.len())].to_string()
@@ -254,14 +291,21 @@ fn plan_submit(html: &str, bot: &str, pick: &OppPick) -> Result<(String, Vec<(St
     Ok((url, fields))
 }
 
-fn submit(url: &str, fields: &[(String, String)], jar_s: &str) -> Result<String, String> {
+fn submit(url: &str, fields: &[(String, String)], jar_s: &str, exclude: &[&str]) -> Result<String, String> {
     let data = fields.iter().map(|(x, y)| format!("{}={}", urlenc(x), urlenc(y))).collect::<Vec<_>>().join("&");
     let body = curl(
         &format!("url = \"{url}\"\ndata = \"{data}\"\n"),
         &["-b", jar_s, "-c", jar_s, "-L", "--max-time", "120", "-w", "\nFINAL:%{url_effective}"],
         false,
     )?;
-    if let Some(mid) = find_match_id(&body) {
+    // The FINAL redirect target is authoritative: a created match lands on /match/<id>.
+    if let Some(fpos) = body.rfind("FINAL:") {
+        let fin = body[fpos + "FINAL:".len()..].lines().next().unwrap_or("");
+        if let Some(mid) = find_match_id(fin, exclude) {
+            return Ok(mid);
+        }
+    }
+    if let Some(mid) = find_match_id(&body, exclude) {
         return Ok(mid);
     }
     let dump = std::env::temp_dir().join(format!("ti_bz_chal_reply_{}.html", std::process::id()));
@@ -311,7 +355,7 @@ fn go(args: &[String]) -> Result<(), String> {
             eprintln!("dry run: nothing sent");
             continue;
         }
-        let mid = submit(&url, &fields, &jar_s)?;
+        let mid = submit(&url, &fields, &jar_s, &[bot.as_str(), pick.id.as_str()])?;
         println!("MATCH {mid}");
     }
     Ok(())
