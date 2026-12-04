@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = ["crates/ti", "crates/ti-worker", "crates/ti-common"]
+default-members = ["crates/ti"]
 exclude = ["lab"]
 
 # Pinned C compiler for Windows-gnu builds (D2032/D2067): cc-rs + simsimd use
