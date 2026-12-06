@@ -571,6 +571,7 @@ pub fn run_dag(args: &[String]) -> ExitCode {
         "seq-recover" => SeqDag::open(&db).and_then(|d| d.connect().map(|_| ())).and_then(|_| run_seq_stat(&db)),
         "seq-verify" => run_seq_verify(&db, rest),
         "tbst-check" => run_tbst_check(&db, rest),
+    "tbst-dump" => run_tbst_dump(&db, rest),
         "gate-import" => run_gate_import(&db, rest),
         "seq-add" => run_seq_add(&db, rest),
         "seq-import" | "jsonl-to-bin" => Err(format!("`ti dag {sub}` is deleted (LAWS A12, D927): old JSON game files were converted once (D807, data/gen/bin/all_runs_D806); new games are binary from ti gen / ti gate")),
@@ -891,6 +892,78 @@ fn run_tbst_check(_db: &str, args: &[String]) -> Result<(), String> {
         return Err("label check FAILED".into());
     }
     println!("label check OK");
+    Ok(())
+}
+
+/// `ti dag tbst-dump --tgam X.tgam --out F.tsv [--games N] [--targets F2.tsv]` (D2290 canary): replay the first N
+/// games of a warm `ti gen` file and write the EXACT inline labels stored in `.tbst` (absolute board, score in cp,
+/// best-move code) plus, optionally, the same positions as `ti ltc --targets` rows in a scattered (pos_key-sorted)
+/// order. This is the warm-gen arm of the warm-vs-cold label canary; it never searches, so it is safe to read a live
+/// file's finished prefix.
+fn run_tbst_dump(_db: &str, args: &[String]) -> Result<(), String> {
+    use std::collections::HashSet;
+    use std::io::{Read, Write};
+    let tgam = crate::flag_str(args, "--tgam").ok_or("usage: ti dag tbst-dump --tgam X.tgam --out F.tsv [--games N] [--targets F2.tsv]")?;
+    let out = crate::flag_str(args, "--out").ok_or("ti dag tbst-dump: --out F.tsv is required")?;
+    let limit = crate::flag_u64(args, "--games").unwrap_or(u64::MAX).max(1) as usize;
+    let tbst = format!("{}.tbst", tgam.trim_end_matches(".tgam"));
+    let mut tb = std::io::BufReader::with_capacity(1 << 20, std::fs::File::open(&tbst).map_err(|e| format!("{tbst}: {e}"))?);
+    let mut h = [0u8; 24];
+    tb.read_exact(&mut h).map_err(|e| format!("{tbst}: {e}"))?;
+    if &h[0..4] != b"TBST" || u32::from_le_bytes(h[4..8].try_into().unwrap()) != 1 {
+        return Err(format!("{tbst}: not a TBST version 1 file"));
+    }
+    let rd = crate::gamedata::GameReader::open(&tgam)?;
+    let mut w = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&out).map_err(|e| format!("{out}: {e}"))?);
+    writeln!(w, "game\tply\tocc0\tocc1\tturn\tscore_cp\tbest_code\tscore_code").map_err(|e| e.to_string())?;
+    // (pos_key, me, opp, turn, ply) for a scattered `ti ltc --targets` reference over the SAME positions.
+    let mut targets: Vec<(u64, u64, u64, u8, u32)> = Vec::new();
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut games = 0usize;
+    let mut rows = 0u64;
+    for g in rd {
+        if games >= limit {
+            break;
+        }
+        let g = g.map_err(|e| format!("tgam: {e}"))?;
+        let mut gb = [0u8; 4];
+        tb.read_exact(&mut gb).map_err(|e| format!("tbst gid: {e}"))?;
+        let (views, _) = g.replay()?;
+        for (i, v) in views.iter().enumerate() {
+            let mut pb = [0u8; 4];
+            tb.read_exact(&mut pb).map_err(|e| format!("tbst ply: {e}"))?;
+            let code = u16::from_le_bytes([pb[0], pb[1]]) & 0x3FF;
+            let sc = i16::from_le_bytes([pb[2], pb[3]]);
+            let b = v.board;
+            let k = crate::gamedata::pos_key(b.occ[b.turn as usize], b.occ[1 - b.turn as usize], 0);
+            // one row per unique position: repeats would make the join ambiguous and double-weight a board.
+            if !seen.insert(k) {
+                continue;
+            }
+            let score = if sc == crate::gamedata::NO_SCORE { String::new() } else { titanium::ttcodec::dec_score(sc).to_string() };
+            writeln!(w, "{games}\t{i}\t{:016x}\t{:016x}\t{}\t{}\t{code}\t{sc}", b.occ[0], b.occ[1], b.turn, score)
+                .map_err(|e| e.to_string())?;
+            rows += 1;
+            if sc != crate::gamedata::NO_SCORE && code != 0 {
+                targets.push((k, b.occ[b.turn as usize], b.occ[1 - b.turn as usize], b.turn, i as u32));
+            }
+        }
+        games += 1;
+    }
+    w.flush().map_err(|e| e.to_string())?;
+    println!("tbst-dump: {games} games, {rows} unique positions -> {out} ({} labelled targets)", targets.len());
+    if let Some(tp) = crate::flag_str(args, "--targets") {
+        // ltc's real reference order is priority-sorted, not game order: sort by pos_key so parent/child plies are
+        // never adjacent (that is exactly the difference the canary must measure).
+        targets.sort_unstable_by_key(|t| t.0);
+        let mut tw = std::io::BufWriter::with_capacity(1 << 20, std::fs::File::create(&tp).map_err(|e| format!("{tp}: {e}"))?);
+        writeln!(tw, "o0_hex\to1_hex\tturn\tply").map_err(|e| e.to_string())?;
+        for (_, me, opp, turn, ply) in &targets {
+            writeln!(tw, "{me:016x}\t{opp:016x}\t{turn}\t{ply}").map_err(|e| e.to_string())?;
+        }
+        tw.flush().map_err(|e| e.to_string())?;
+        println!("tbst-dump: {} scattered targets -> {tp}", targets.len());
+    }
     Ok(())
 }
 

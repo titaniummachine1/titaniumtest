@@ -180,8 +180,68 @@ struct Counters {
     tail_games: AtomicU64,
     /// tail games whose real result contradicts the leader at the trigger
     tail_flip: AtomicU64,
+    /// stateless-walk games that kept their opening (past the d2 reroll gate)
+    walk_games: AtomicU64,
+    /// discarded walk openings (terminal or |d2| > 250 cp at ply k)
+    walk_rerolls: AtomicU64,
     /// reason histogram for the canary report
     armd_reasons: Mutex<HashMap<&'static str, u64>>,
+}
+
+/// D2162: thread/game-seeded xorshift64 for the stateless opening walk (no shared state).
+pub(crate) fn xorshift64(x: &mut u64) -> u64 {
+    let mut v = *x;
+    v ^= v << 13;
+    v ^= v >> 7;
+    v ^= v << 17;
+    *x = v;
+    v
+}
+
+/// D2162: walk length, uniform in 6..=8.
+pub(crate) fn walk_k(rng: &mut u64) -> u32 {
+    6 + (xorshift64(rng) % 3) as u32
+}
+
+/// D2162: one walk ply: 50/50 clone-vs-jump class when both exist, then uniform in class
+/// (reservoir sampling, no allocation).
+pub(crate) fn walk_pick(ml: &MoveList, rng: &mut u64) -> Option<Move> {
+    let mut clones = 0u32;
+    let mut jumps = 0u32;
+    for m in ml.iter() {
+        if m.is_clone() {
+            clones += 1;
+        } else {
+            jumps += 1;
+        }
+    }
+    if clones + jumps == 0 {
+        return None;
+    }
+    let want_clone = if clones > 0 && jumps > 0 { xorshift64(rng) % 2 == 0 } else { clones > 0 };
+    let mut n = 0u32;
+    let mut pick = None;
+    for m in ml.iter() {
+        if m.is_clone() == want_clone {
+            n += 1;
+            if xorshift64(rng) % n as u64 == 0 {
+                pick = Some(m);
+            }
+        }
+    }
+    pick
+}
+
+/// D2162: OS-held exclusive per-STEM lock for the whole worker run (fs2: LockFileEx on
+/// Windows, flock on Unix). Auto-releases on crash/kill; a second worker on the same
+/// STEM fails immediately instead of interleaving writes. The file itself may linger;
+/// only the held lock matters, never mere existence.
+pub(crate) fn acquire_stem_lock(stem: &str) -> Result<std::fs::File, String> {
+    use fs2::FileExt;
+    let p = format!("{stem}.lock");
+    let f = std::fs::OpenOptions::new().read(true).write(true).create(true).open(&p).map_err(|e| format!("gen: cannot open {p}: {e}"))?;
+    f.try_lock_exclusive().map_err(|e| format!("gen: {stem} is locked by another running worker ({p}: {e}); refusing second instance"))?;
+    Ok(f)
 }
 
 /// D2112 (tightened GLM option): fixed-budget labeling is experiment-only.
@@ -216,11 +276,17 @@ pub(crate) fn r0_tail_update(prev: &mut Option<(i8, u8)>, reason: &str, score: i
 
 pub fn run_gen(args: &[String]) -> ExitCode {
     let Some(out) = crate::flag_str(args, "--out") else {
-        eprintln!("usage: ti gen --out STEM [--games 500] [--unsafe-fixed-nodes N] [--threads auto] [--seq-dag DB] [--src NAME] [--book FILE] [--book0 N] [--stop-file PATH (default: STOP in the --out folder)] [--label-dump FILE] [--label-from-ply N (default 4: skip armD labels on opening plies)]");
+        eprintln!("usage: ti gen --out STEM [--games 500] [--unsafe-fixed-nodes N] [--threads auto] [--seq-dag DB] [--src NAME] [--book FILE] [--book0 N] [--seed N] [--no-opening-walk] [--cold-labels] [--cold-from-ply N (D2293: label plies >= N cold, warm before)] [--stop-file PATH (default: STOP in the --out folder)] [--pause-file PATH (default: PAUSE in the --out folder; content = resume timestamp, D2255)] [--label-dump FILE] [--label-from-ply N (default 4: skip armD labels on opening plies)]");
         eprintln!("  default labels: armD greedy-regret (D1827, shared with ti ltc); fixed-budget labels require explicit --unsafe-fixed-nodes N (never for training data)");
         return ExitCode::FAILURE;
     };
     // D1174: clean stop. Before each new game the threads look for this file; if it exists no new game starts.
+    // D2255: timed pause (PAUSE file, `<stem dir>/PAUSE` by default) parks new games until its
+    // timestamp; STOP always wins over PAUSE.
+    let pause_file = crate::flag_str(args, "--pause-file").unwrap_or_else(|| {
+        let dir = std::path::Path::new(&out).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
+        dir.join("PAUSE").to_string_lossy().into_owned()
+    });
     let stop_file = crate::flag_str(args, "--stop-file").unwrap_or_else(|| {
         let dir = std::path::Path::new(&out).parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(std::path::Path::new("."));
         dir.join("STOP").to_string_lossy().into_owned()
@@ -245,6 +311,8 @@ pub fn run_gen(args: &[String]) -> ExitCode {
         None => None,
     };
     let stopped = std::sync::atomic::AtomicBool::new(false);
+    // D2255: set while a timed pause is active (games in flight finish and are written; no new game starts)
+    let paused = std::sync::atomic::AtomicBool::new(false);
     // LAWS A12 (D927): one idiot-proof generator. STANDARD (default): the engine is the current main (behavioural check
     // below) with its own net / policy / SmallNet, TT 2^22, >= 5,000 nodes per move; the weakening flags are refused.
     // EXPERIMENT (D931): only with --experiment NAME; overrides allowed; outputs AND the DAG must be under experiments/.
@@ -268,6 +336,24 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     // DXXXX: unlabeled opening plies (book-induced duplicates carry no learning signal;
     // verified by the 60 s throughput test before changing the default of 4).
     let label_from_ply = crate::flag_u64(args, "--label-from-ply").unwrap_or(4) as u32;
+    // D2162 stateless opening walk (default): per-game seed stream, k uniform in 6..=8
+    // unlabeled plies, 50/50 clone-vs-jump then uniform in class, reroll on terminal or
+    // |depth-2 score| > 250 cp at ply k. Disjoint across boxes via unique --seed, zero
+    // shared state. --no-opening-walk restores the legacy stateful DAG exclusion.
+    let seed: u64 = crate::flag_u64(args, "--seed").unwrap_or(0x243F_6A88_85A3_08D3);
+    let walk = !crate::has_flag(args, "--no-opening-walk");
+    // D2162b: --cold-labels restores per-position TT resets (canary/parity mode; default warm).
+    if crate::has_flag(args, "--cold-labels") {
+        crate::armlabel::COLD_LABELS.store(true, Ordering::Relaxed);
+    }
+    // D2293: --cold-from-ply N labels plies >= N cold (fresh searcher per position) and keeps
+    // earlier plies warm. 0/absent = off. Only meaningful together with armD labels.
+    if let Some(v) = crate::flag_u64(args, "--cold-from-ply") {
+        if use_armd && v > 0 {
+            crate::armlabel::COLD_FROM_PLY.store(v as u32, Ordering::Relaxed);
+            eprintln!("gen: cold labels from ply {} (warm before; D2293 selective cold)", v);
+        }
+    }
     if fixed_budget_needs_experiment(unsafe_fixed, explicit_nodes, &exp) {
         eprintln!("gen: --unsafe-fixed-nodes / --nodes select the legacy fixed-budget labeler, which is EXPERIMENT-ONLY (pass --experiment NAME); the standard path always uses armD");
         return ExitCode::FAILURE;
@@ -318,6 +404,12 @@ pub fn run_gen(args: &[String]) -> ExitCode {
             }
         },
     };
+    // D2162: --shard inflates DAG novelty counts which walk mode never reads; refuse the
+    // silent no-op (walk RNGs are disjoint per --seed, sharding is redundant).
+    if walk && crate::flag_str(args, "--shard").is_some() {
+        eprintln!("gen: --shard needs the stateful DAG exclusion it shards over; the stateless opening walk (default) is disjoint per --seed already. Pass --no-opening-walk to use --shard, or drop --shard.");
+        return ExitCode::FAILURE;
+    }
     let engine_id = match (identity, &exp) {
         (Ok(id), _) => {
             eprintln!("gen: engine = current main {} (identity check: {} positions, {} nodes equal to the main exe)", id.main_commit, id.positions, id.nodes);
@@ -344,14 +436,23 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     // ON; flipping the switch earlier makes every check fail into rebuild_and_rerun).
     // From here on, moves AND armD labels share SmallNet-prune-free search.
     if use_armd {
-        titanium::search::set_smallnet_child_prune(false);
+        titanium::search::set_fut_sn(false);
     }
     assert!(
-        !use_armd || !titanium::search::smallnet_child_prune_enabled(),
+        !use_armd || !titanium::search::fut_sn_on(),
         "ti gen armD requires smallnet_child_prune OFF (SmallNet ON poisons training labels)"
     );
     if use_armd {
         eprintln!("search_config: smallnet_child_prune=OFF (full BigNet child eval; LMR/NMP active)");
+    }
+    // Step-0 item 1 (D2180): pin the explicit label knob table. AFTER the
+    // identity check above (bundled defaults), BEFORE any searcher is built.
+    if use_armd {
+        if let Err(e) = crate::genguard::pin_label_knobs() {
+            eprintln!("gen: label knob pin: {e}");
+            return ExitCode::FAILURE;
+        }
+        eprintln!("label_knobs: pinned explicit label table (Step-0 D2180; future knobs_main.txt match-tuning cannot drift ti gen labels)");
     }
     let node_limit = Some(nodes);
     let default_threads = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(2).clamp(1, 6) as u64;
@@ -416,6 +517,15 @@ pub fn run_gen(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    // D2162: OS-held exclusive per-STEM lock for the whole run (auto-releases on crash/kill;
+    // a second worker on the same STEM fails immediately instead of interleaving writes).
+    let _stem_lock = match acquire_stem_lock(&stem) {
+        Ok(f) => f,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::FAILURE;
+        }
+    };
     let mut id = match &engine_id {
         Some(e) => e.json(),
         None => serde_json::json!({ "identity_check": "FAILED: the engine is NOT the current main (experiment)" }),
@@ -427,6 +537,8 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     id["label_policy"] = serde_json::json!(if use_armd { format!("{} (D24 default)", crate::armlabel::POLICY_ID) } else { "fixed-nodes legacy (explicit opt-in; NOT D24)".to_string() });
     id["label_budget"] = serde_json::json!(if use_armd { "armD R1-R4 dynamic, 40k node fuse, depth cap min(10,empties+2)".to_string() } else { format!("fixed {nodes} nodes") });
     id["shard"] = serde_json::json!(shard.map(|(k, n)| format!("{k}/{n} (2-ply openings by sequence hash, D1041)")));
+    id["seed"] = serde_json::json!(seed);
+    id["opening_walk"] = serde_json::json!(if walk { "stateless 6..=8 plies, 50/50 clone/jump, d2<=250cp gate" } else { "off (--no-opening-walk): stateful DAG exclusion" });
     id["started"] = serde_json::json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
     if let Err(e) = std::fs::write(format!("{stem}.engine.json"), serde_json::to_string_pretty(&id).unwrap_or_default()) {
         eprintln!("gen: cannot write {stem}.engine.json: {e}");
@@ -443,6 +555,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     let idx_base: i64 = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64) * 100_000;
     let next = AtomicU32::new(0);
     let done = AtomicU32::new(0);
+    let worker_id = AtomicU32::new(0);
     let cnt = Counters::default();
     let err: Mutex<Option<String>> = Mutex::new(None);
     let t0 = std::time::Instant::now();
@@ -451,7 +564,16 @@ pub fn run_gen(args: &[String]) -> ExitCode {
         for _ in 0..threads {
             s.spawn(|| {
                 let run = || -> Result<(), String> {
+                    let wid = worker_id.fetch_add(1, Ordering::Relaxed);
                     let conn = dag.connect()?;
+                    // D2162: one warm searcher pair per worker thread for the whole run (TT + eval
+                    // cache + killers + history persist across plies AND games; no per-ply/per-game wipe).
+                    // No TT generation bump: Tt::step_age is crate-private to the engine (mainpromo
+                    // untouched by design); entries age out by depth/empties replacement instead.
+                    let mut searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
+                    searcher.set_nnue(net);
+                    let mut label_searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
+                    label_searcher.set_nnue(net);
                     // moves (codes) already played after this sequence: the DAG + games in flight
                     // code -> number of games that played it (DAG + in flight)
                     let played_from = |h: u64| -> Result<HashMap<u16, i64>, String> {
@@ -473,6 +595,36 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                             stopped.store(true, Ordering::Relaxed);
                             return Ok(());
                         }
+                        // D2255: timed pause. Park (flush already done per game) until the timestamp passes;
+                        // the gen process deletes the pause file itself and resumes this SAME run.
+                        if !paused.load(Ordering::Relaxed) {
+                            if let Some(hold) = crate::stopctl::pause_requested(Some(std::path::Path::new(&pause_file).parent().unwrap_or(std::path::Path::new(".")))) {
+                                match hold {
+                                    crate::stopctl::PauseHold::Until(d) => {
+                                        if paused.compare_exchange(false, true, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+                                            eprintln!("gen: PAUSED by {pause_file}: no new games until the timestamp; in-flight games finish and are written (gen resumes itself)");
+                                        }
+                                        std::thread::sleep(d.min(std::time::Duration::from_secs(30)));
+                                        continue;
+                                    }
+                                    crate::stopctl::PauseHold::Expired(p) => {
+                                        let _ = std::fs::remove_file(&p);
+                                        paused.store(false, Ordering::Relaxed);
+                                        eprintln!("gen: RESUMED - pause file {} expired and was removed; generation continues", p.display());
+                                    }
+                                }
+                            }
+                        } else if std::path::Path::new(&stop_file).exists() || crate::stopctl::stop_all_path().exists() {
+                            stopped.store(true, Ordering::Relaxed);
+                            return Ok(());
+                        } else if let Some(crate::stopctl::PauseHold::Expired(p)) = crate::stopctl::pause_requested(Some(std::path::Path::new(&pause_file).parent().unwrap_or(std::path::Path::new(".")))) {
+                            let _ = std::fs::remove_file(&p);
+                            paused.store(false, Ordering::Relaxed);
+                            eprintln!("gen: RESUMED - pause file {} expired and was removed; generation continues", p.display());
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_secs(5));
+                            continue;
+                        }
                         let idx = book.as_ref().map_or(0, |l| (book0 + game as usize) % l.len());
                         let start = match book.as_ref() {
                             Some(l) => Board::from_str(&l[idx]).ok_or_else(|| format!("bad book line: {}", l[idx]))?,
@@ -480,12 +632,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                         };
                         let mut b = start;
                         let mut h = seq_root(&start);
-                        let mut searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
-                        searcher.set_nnue(net);
-                        // D24: dedicated label searcher (own TT, reset per position inside
-                        // label_position for bit-identical labels regardless of game history).
-                        let mut label_searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
-                        label_searcher.set_nnue(net);
+                        // (warm searchers live at thread scope now, D2162; nothing per game)
                         let mut plies_bin: Vec<(u16, i16)> = Vec::new();
                         let mut best_bin: Vec<(u16, i16)> = Vec::new();
                         let mut played: Vec<Move> = Vec::new();
@@ -498,6 +645,55 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                         let mut prev_r0: Option<(i8, u8)> = None;
                         let mut trigger_leader: Option<u8> = None;
                         let mut ml = MoveList::new();
+                        // D2162 stateless opening walk: k uniform in 6..=8 unlabeled plies from the
+                        // start (book or startpos), 50/50 clone-vs-jump class then uniform in class.
+                        // Seed stream: --seed ^ worker ^ game (disjoint across boxes with unique --seed,
+                        // zero shared state). Reroll the whole game on terminal / |d2| > 250 cp at ply k.
+                        let mut wrng = seed ^ ((wid as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15)) ^ ((game as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9));
+                        let mut wk = 0u32;
+                        if walk {
+                            wk = walk_k(&mut wrng);
+                            let mut kept = false;
+                            for _ in 0..100 {
+                                let mut wb = start;
+                                let mut wplayed: Vec<Move> = Vec::new();
+                                let mut ok = true;
+                                for _ in 0..wk {
+                                    wb.legal_moves_dedup_into(&mut ml);
+                                    let Some(mv) = walk_pick(&ml, &mut wrng) else { ok = false; break };
+                                    wb = wb.make(mv);
+                                    if wb.bz_over() { ok = false; break; }
+                                    wplayed.push(mv);
+                                }
+                                if !ok {
+                                    cnt.walk_rerolls.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                // exit gate at ply k: terminal or |depth-2 score| > 250 cp -> reroll
+                                let glimits = SearchLimits { time: None, max_nodes: Some(50_000), max_depth: 2 };
+                                let gr = searcher.search_bz(&wb, &glimits);
+                                if gr.best.is_none() || gr.score.abs() > 250 {
+                                    cnt.walk_rerolls.fetch_add(1, Ordering::Relaxed);
+                                    continue;
+                                }
+                                // commit: walk plies are real game plies (played + plies for replay,
+                                // best_bin filler like other unlabeled plies; games-tdat drops filler).
+                                for mv in wplayed {
+                                    played.push(mv);
+                                    plies_bin.push((titanium::ttcodec::move_code(mv), crate::gamedata::NO_SCORE));
+                                    best_bin.push((0u16, crate::gamedata::NO_SCORE));
+                                    cnt.unlabeled_plies.fetch_add(1, Ordering::Relaxed);
+                                }
+                                b = wb;
+                                ply = wk;
+                                cnt.walk_games.fetch_add(1, Ordering::Relaxed);
+                                kept = true;
+                                break;
+                            }
+                            if !kept {
+                                eprintln!("gen: game {game}: 100 walk rerolls, playing from start anyway");
+                            }
+                        }
                         while !b.bz_over() && ply < 400 && b.has_moves(b.turn) {
                             let limits = SearchLimits {
                                 time: None,
@@ -509,7 +705,8 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                             // position); only when that move was already played here, (2) one search that leaves
                             // out every move already played here at once.
                             let t_dag = std::time::Instant::now();
-                            let mut played_here = played_from(h)?;
+                            // D2162: walk mode never consults the DAG for move choice (stateless).
+                            let mut played_here = if walk { HashMap::new() } else { played_from(h)? };
                             cnt.dag_ns.fetch_add(t_dag.elapsed().as_nanos() as u64, Ordering::Relaxed);
                             if let (Some((k, n)), 1) = (shard, ply) {
                                 // ply 1 (second move): moves whose 2-ply sequence belongs to another shard count as
@@ -527,14 +724,15 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                             // First choice: the armD label's own move on labeled plies (a single cold run
                             // doubles as move source + label; counsel D1/D2). Unlabeled plies (book skip,
                             // R0 tail) and legacy mode keep the fixed-budget search exactly as before.
-                            let unlabeled = tail || (use_armd && ply < label_from_ply);
+                            // D2162: labeling starts at max(label_from_ply, walk k); walk plies are filler.
+                            let unlabeled = tail || (use_armd && ply < label_from_ply.max(if walk { wk } else { 0 }));
                             let mut lab_best: Option<Move> = None;
                             let mut lab_ts: i16 = crate::gamedata::NO_SCORE;
                             let mut lab_reason: &'static str = "";
                             let mut lab_score: i32 = 0;
                             let first: titanium::search::SearchResult;
                             if use_armd && !unlabeled {
-                                let lab = crate::armlabel::label_position(&mut label_searcher, nn, b.occ[0], b.occ[1], b.turn);
+                                let lab = crate::armlabel::label_position_ply(&mut label_searcher, nn, b.occ[0], b.occ[1], b.turn, ply as u32);
                                 cnt.armd_labels.fetch_add(1, Ordering::Relaxed);
                                 cnt.armd_nodes.fetch_add(lab.nodes, Ordering::Relaxed);
                                 *cnt.armd_reasons.lock().unwrap().entry(lab.reason).or_insert(0) += 1;
@@ -599,7 +797,8 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                             let Some(m0) = first.best else { break };
                             let top: Option<(Move, i16)> = Some((m0, safe_gen_score(&first)));
                             cnt.plies.fetch_add(1, Ordering::Relaxed);
-                            let (mv, r) = if !played_here.contains_key(&seq_code(&b, m0)) {
+                            // D2162: from ply k onward lab.best is always both played and recorded.
+                            let (mv, r) = if walk || !played_here.contains_key(&seq_code(&b, m0)) {
                                 cnt.best_new.fetch_add(1, Ordering::Relaxed);
                                 (m0, first)
                             } else {
@@ -766,6 +965,9 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     if stopped.load(Ordering::Relaxed) {
         eprintln!("gen: STOPPED CLEANLY by {stop_file}: no new games started, every game in flight finished and written");
     }
+    if paused.load(Ordering::Relaxed) {
+        eprintln!("gen: ending while PAUSED by {pause_file}: no new games started, every game in flight finished and written");
+    }
     eprintln!("gen: done {} games -> {stem}.tgam + {stem}.tbst in {:.0}s on {threads} thread(s)", done.load(Ordering::Relaxed), t0.elapsed().as_secs_f64());
     if use_armd {
         let n = g(&cnt.armd_labels).max(1);
@@ -774,6 +976,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
         let rs: Vec<String> = reasons.iter().map(|(k, v)| format!("{k}={v}")).collect();
         eprintln!("gen: armD labels {} (mean {:.0} nodes/ply, poison-dropped {}, too-easy-skipped {}) | reasons: {}", n, g(&cnt.armd_nodes) as f64 / n as f64, g(&cnt.armd_poison), g(&cnt.armd_skipped), rs.join(" "));
         eprintln!("gen: unlabeled plies {} (opening skip + R0 tail); tail games {}, tail flips {}", g(&cnt.unlabeled_plies), g(&cnt.tail_games), g(&cnt.tail_flip));
+        eprintln!("gen: opening walk {} kept, {} rerolled (|d2|>250cp or terminal at ply k)", g(&cnt.walk_games), g(&cnt.walk_rerolls));
     }
     ExitCode::SUCCESS
 }
@@ -898,5 +1101,59 @@ mod fixed_budget_gating_tests {
         // zero score: no leader, no trigger (but streak state updates)
         assert_eq!(r0_tail_update(&mut st, "R0_saturated", 0, 1), None);
         assert_eq!(r0_tail_update(&mut st, "R0_saturated", -800, 0), None);
+    }
+
+    #[test]
+    fn walk_length_in_6_to_8_and_deterministic() {
+        use super::{walk_k, xorshift64};
+        let _ = xorshift64;
+        let mut r1 = 0x243F_6A88_85A3_08D3u64 ^ 0x9E37_79B9_7F4A_7C15;
+        let k1 = walk_k(&mut r1);
+        assert!((6..=8).contains(&k1));
+        let mut r2 = 0x243F_6A88_85A3_08D3u64 ^ 0x9E37_79B9_7F4A_7C15;
+        assert_eq!(walk_k(&mut r2), k1);
+    }
+
+    #[test]
+    fn walk_pick_splits_classes_and_replays() {
+        use super::walk_pick;
+        use titanium::{Board, MoveList};
+        let b = Board::start();
+        let mut ml = MoveList::new();
+        b.legal_moves_dedup_into(&mut ml);
+        assert!(ml.len() >= 2);
+        let (mut nc, mut nj) = (0, 0);
+        for s in [1u64, 2, 3, 4, 5, 6] {
+            let mut rng = s.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            for _ in 0..50 {
+                let m = walk_pick(&ml, &mut rng).expect("startpos has moves");
+                if m.is_clone() {
+                    nc += 1;
+                } else {
+                    nj += 1;
+                }
+            }
+        }
+        assert!(nc > 0 && nj > 0, "both classes must be picked");
+        // determinism: same stream replays identically
+        let mut ra = 7u64;
+        let mut rb = 7u64;
+        for _ in 0..20 {
+            let (a, c) = (walk_pick(&ml, &mut ra).unwrap(), walk_pick(&ml, &mut rb).unwrap());
+            assert_eq!((a.from, a.to), (c.from, c.to));
+        }
+    }
+
+    #[test]
+    fn stem_lock_second_instance_fails_while_held() {
+        use super::acquire_stem_lock;
+        let dir = std::env::temp_dir().join("ti_gen_lock_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let stem = dir.join("x").to_string_lossy().into_owned();
+        let held = acquire_stem_lock(&stem).expect("first acquire");
+        assert!(acquire_stem_lock(&stem).is_err(), "second instance must fail while held");
+        drop(held);
+        assert!(acquire_stem_lock(&stem).is_ok(), "must succeed after release");
+        std::fs::remove_file(format!("{stem}.lock")).ok();
     }
 }

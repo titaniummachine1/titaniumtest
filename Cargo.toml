@@ -8,21 +8,37 @@ exclude = ["lab"]
 # this instead of PATH discovery; changing it invalidates simsimd/turso fingerprints.
 # NOTE: [patch] must live in this workspace root to apply to all members.
 [patch."https://github.com/titaniummachine1/titanium-ataxx"]
-titanium = { path = "C:/gitProjects/mainpromo-ataxx/crates/titanium" }
+titanium = { path = "C:/gitProjects/mainclean-ataxx/crates/titanium" }
 
 [profile.release]
 opt-level = 3
 lto = "thin"
 codegen-units = 1
 
-# Phase 1 fast iteration (D2067): hub tools compile in seconds; heavy deps stay
-# release-hot. `package."*"` covers all non-workspace deps (turso, serde, clap,
-# engine via path patch); ti itself stays opt-level 0 + debuginfo lite.
 [profile.dev]
 opt-level = 0
 debug = "line-tables-only"
 incremental = true
 
-[profile.dev.package."*"]
-opt-level = 3
-debug = 0
+# D2161 (user order): NO optimized dependencies in dev. The old D2067
+# package."*" opt-3 override is REMOVED: plain opt-0 everywhere.
+# NOTE: simsimd's own build.rs hard-codes .opt_level(3) for its C file (upstream,
+# not our profile); that is why opt-0/1/2 profile tweaks never changed the C
+# probe outcome. What actually broke dev linking was the missing archiver
+# (AR=None -> no libsimsimd.a); fixed persistently via AR in .cargo/config.
+# (Kept as a comment so nobody re-adds opt-3 blindly.)
+
+# Fast iteration (D2155, counsel option c): release-ABI-compatible profile without
+# the thin-LTO / single-CGU tax ([profile.release] pins lto = "thin",
+# codegen-units = 1, which costs ~4 min per ti-worker edit). dev stays blocked by
+# crates/ti-worker/build.rs (it fires on PROFILE == "debug" only; "fast-rel"
+# passes untouched). Workflow: `cargo check` for syntax, `--profile fast-rel`
+# for tests/iteration; full `--release` ONLY for timed benchmarks, parity
+# canaries and final/Docker binaries, and only on explicit GO.
+[profile.fast-rel]
+inherits = "release"
+opt-level = 2
+lto = false
+codegen-units = 16
+incremental = true
+debug = false

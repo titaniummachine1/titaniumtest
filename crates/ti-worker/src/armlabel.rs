@@ -25,11 +25,14 @@
 //! `ti gen` / `ti ltc` matches stay exhaustive with zero edits to those files);
 //! they are never constructed.
 //!
-//! DETERMINISM CONTRACT (canary requirement): `label_position` resets the searcher
-//! (TT + killers + history) on entry, so identical (board, net) inputs always produce
-//! bit-identical outputs regardless of caller, thread, or history. Do NOT share a
-//! warm searcher across calls. Do NOT cache across positions.
+//! DETERMINISM CONTRACT (D2162 owner order + D2290 canary): warm is the DEFAULT. The
+//! searcher (TT + eval cache + killers + history) is shared across calls, so identical
+//! (board, net) inputs are NOT guaranteed bit-identical across callers/history; the
+//! reference behaviour is statistical, proven by the cold-vs-warm canary (D2290).
+//! `COLD_LABELS` (`--cold-labels`, wired in ti gen and ti ltc) restores the pre-D2162
+//! per-position reset for parity runs. Never cache across positions.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use titanium::nnue::Nnue;
 use titanium::search::{evaluate, Searcher, SearchLimits, StopReason};
 use titanium::{Board, Move, MoveList};
@@ -503,12 +506,49 @@ fn decide(
     None
 }
 
-/// Shared armD greedy-regret entry point (D1827). Deterministic: resets the searcher
-/// (TT + killers + history) on entry, so identical (board, net) inputs always produce
-/// bit-identical outputs. Depth-stepped d=2..=min(10, empties+2) over a warm TT with a
-/// 40k cumulative node fuse.
+/// Shared armD greedy-regret entry point (D1827). D2162 (user order): NO reset on entry.
+/// The searcher (TT + eval cache + killers + history) stays warm across plies AND games.
+/// Depth-stepped d=2..=min(10, empties+2) over the warm TT with a 40k cumulative node fuse.
+/// Identical (board, net) inputs no longer guarantee bit-identical outputs across sequential
+/// calls; the D24 gen==ltc canary (429/429) stands as a one-time wiring receipt, not a gate.
+/// D2162b: --cold-labels (COLD_LABELS) restores the pre-D2162 per-position reset for
+/// canary/parity runs; it must be set before any label call in the process.
+pub static COLD_LABELS: AtomicBool = AtomicBool::new(false);
+
+/// D2293 (counsel order): selective cold labeling. When `COLD_FROM_PLY > 0`, every
+/// position whose ply is at or beyond that value gets a fresh searcher (cold TT), while
+/// earlier plies stay warm. The D2290 canary showed the warm parent->child TT graft is
+/// clean through ply 40 (5-7 cp MAE) but compresses late-ply scores (44.6 cp at ply 41+,
+/// slope 0.92); cold labeling restores the un-grafted score. Set via `--cold-from-ply N`
+/// in ti gen (0 = off, the default). Must be set before any label call in the process.
+pub static COLD_FROM_PLY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// True when this ply must be labeled cold (selective-cold mode).
+#[inline]
+fn cold_for_ply(ply: u32) -> bool {
+    let from = COLD_FROM_PLY.load(Ordering::Relaxed);
+    from > 0 && ply >= from
+}
+
 pub fn label_position(se: &mut Searcher, nn: &Nnue, occ0: u64, occ1: u64, turn: u8) -> ArmDLabel {
-    se.reset_for_new_game();
+    label_position_ply(se, nn, occ0, occ1, turn, 0)
+}
+
+/// D2293: ply-aware entry. `ply` = position ply inside its game (0 for callers that do
+/// not track it, e.g. offline relabeling of scattered targets). Cold behavior:
+/// COLD_LABELS forces every position cold; otherwise positions with ply >= COLD_FROM_PLY
+/// are labeled cold and the rest warm.
+pub fn label_position_ply(
+    se: &mut Searcher,
+    nn: &Nnue,
+    occ0: u64,
+    occ1: u64,
+    turn: u8,
+    ply: u32,
+) -> ArmDLabel {
+    if COLD_LABELS.load(Ordering::Relaxed) || cold_for_ply(ply) {
+        se.reset_for_new_game();
+    }
     let b = Board::from_occ(occ0, occ1, 0, turn);
     let empties: u32 = (b.occ[0] | b.occ[1]).count_ones();
     let empties = 49u32.saturating_sub(empties);
@@ -1069,5 +1109,20 @@ mod tests {
         // Round-trip: from_occ with absolute colors reproduces the live board exactly.
         let rt = Board::from_occ(b.occ[0], b.occ[1], b.blockers, b.turn);
         assert_eq!(rt.to_string(), b.to_string());
+    }
+
+    #[test]
+    fn cold_labels_are_bit_identical_across_calls() {
+        use crate::armlabel::{label_position, COLD_LABELS};
+        use std::sync::atomic::Ordering;
+        let nn = titanium::nnue::Nnue::bundled_static();
+        let mut se = titanium::search::Searcher::with_tt_bits_unconfigured(crate::genguard::standard().tt_bits);
+        se.set_nnue(Some(nn));
+        COLD_LABELS.store(true, Ordering::Relaxed);
+        let b = titanium::Board::start();
+        let a = label_position(&mut se, nn, b.occ[0], b.occ[1], b.turn);
+        let c = label_position(&mut se, nn, b.occ[0], b.occ[1], b.turn);
+        COLD_LABELS.store(false, Ordering::Relaxed);
+        assert_eq!((a.score, a.reason), (c.score, c.reason));
     }
 }

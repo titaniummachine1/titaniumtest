@@ -68,6 +68,15 @@ use titanium::nnue::Nnue;
 use titanium::{Board, Move, SearchLimits, Searcher};
 use clap::{CommandFactory, Parser, Subcommand};
 
+const HUB_META: ti_common::hubstamp::Meta = ti_common::hubstamp::Meta {
+    build_id: env!("TI_HUB_BUILD_ID"),
+    git_head: env!("TI_HUB_GIT_HEAD"),
+    tree_hash: env!("TI_HUB_TREE_HASH"),
+    built_at: env!("TI_HUB_BUILT_AT"),
+    profile: env!("TI_HUB_PROFILE"),
+    root: env!("TI_HUB_ROOT"),
+};
+
 const RELABEL_CHUNK_SIZE: usize = 5000;
 
 /// Typed CLI skin (D2005): one `enum TiCommand` is the single source of
@@ -312,6 +321,17 @@ fn run_gen_fingerprint(args: &[String]) -> ExitCode {
 }
 
 fn main() -> ExitCode {
+    // D2276/D35: a stale or copied hub binary must never do work. Metadata
+    // requests (`--hub-stamp`, `--self-hash`) are answered before verification
+    // so `tools/publish_hub.ps1` can inspect a not-yet-stamped copy.
+    let hub_argv: Vec<String> = std::env::args().collect();
+    if let Some(code) = ti_common::hubstamp::handle_meta_args(&hub_argv, &HUB_META) {
+        return code;
+    }
+    if let Err(e) = ti_common::hubstamp::verify_current_exe(&HUB_META) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     // (D2005): clap validates shape FIRST (unknown subcommand -> exit 2;
     // per-subcommand --help is intercepted by arm!() and never launches work).
     let cli = Cli::parse();

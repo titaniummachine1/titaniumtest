@@ -66,6 +66,42 @@ pub fn standard() -> Standard {
     }
     st
 }
+
+/// Step-0 item 1 (D2180): pin the EXPLICIT label knob table for ti gen / ti ltc.
+///
+/// `label_knobs.txt` is a byte copy of `data/nnue/knobs_main.txt` at pin time
+/// (sha256 6A740AA8..., see D2180). The engine embeds knobs_main.txt at ITS
+/// compile time, so any future match-tuning of that file would otherwise
+/// silently drift ti gen / ti ltc label trees. Both armD label paths call this
+/// ONCE at startup — after the genguard identity check (which MUST run at
+/// bundled defaults), before the first label Searcher is built. Every label
+/// search in the process then uses the pinned table. Bit-identical today by
+/// construction (pinned spec == bundled values); proven by the D24 canary
+/// (429/429) + identical `go depth 9` node counts on the release binary.
+/// Match-play paths (serve/gate/probe) NEVER call this: they follow the
+/// engine defaults so Gates 1-3 + SPSA tune the live tree.
+pub fn pin_label_knobs() -> Result<(), String> {
+    let spec = include_str!("label_knobs.txt");
+    match titanium::search::set_knobs(spec) {
+        Ok(()) => Ok(()),
+        // The identity check above already searched in-process, and the engine's
+        // `knob_table()` is a get_or_init that installs the bundled table on the
+        // first search. So by the time this runs the process-wide table is set.
+        // That is fine EXACTLY when the pinned table equals the active one (it is
+        // byte-identical to data/nnue/knobs_main.txt today): accept, and refuse
+        // only a real mismatch instead of silently labelling with another table.
+        Err(e) if e.contains("already set") => {
+            let want = titanium::search::parse_knobs(spec)?;
+            let have = titanium::search::knob_table();
+            if want == have {
+                Ok(())
+            } else {
+                Err(format!("{e} AND the active search table differs from the pinned label table"))
+            }
+        }
+        Err(e) => Err(e),
+    }
+}
 /// depth of the identity searches (fast: well under a second per position)
 const CHECK_DEPTH: u8 = 7;
 /// number of book positions searched for the identity check

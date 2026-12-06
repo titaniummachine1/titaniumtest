@@ -774,13 +774,89 @@ fn sync_sparse(tab: &mut [f32], z: &[f32], x: &mut [f32], last_s: &mut [f64], s_
     }
 }
 
+/// D2151/D2153: parse one 16-col armD roots row -> (own, opp, from, to) in ENGINE squares.
+/// Move text is in the ltc writer convention (`crate::ltc::uai`: rank digit = row-from-bottom + 1,
+/// i.e. rank-mirrored vs `Board::parse_sq`); decode it here, never with the engine parser.
+/// turn == 1 rows are swapped to mover-first (the label move is unchanged).
+/// Ok(..) on success; Err(reason) with reason in {"bad_hex","bad_move","illegal_move","few_moves"}.
+fn parse_roots_row(line: &str, ml: &mut MoveList) -> Result<(u64, u64, u8, u8), &'static str> {
+    let c: Vec<&str> = line.split('\t').collect();
+    let o0 = u64::from_str_radix(c.get(2).map(|s| s.trim()).unwrap_or(""), 16).map_err(|_| "bad_hex")?;
+    let o1 = u64::from_str_radix(c.get(3).map(|s| s.trim()).unwrap_or(""), 16).map_err(|_| "bad_hex")?;
+    let (own, opp) = if c.get(4).map(|s| s.trim()).unwrap_or("0") == "1" { (o1, o0) } else { (o0, o1) };
+    let mb = c.get(10).map(|s| s.trim()).unwrap_or("").as_bytes();
+    if mb.len() != 4 {
+        return Err("bad_move");
+    }
+    let wsq = |i: usize| {
+        let f = mb[i].to_ascii_lowercase().wrapping_sub(b'a');
+        let d = mb[i + 1].wrapping_sub(b'0');
+        if f >= 7 || d < 1 || d > 7 {
+            None
+        } else {
+            Some((d - 1) * 7 + f)
+        }
+    };
+    let (from_e, to_e) = match (wsq(0), wsq(2)) {
+        (Some(f), Some(t)) => (f, t),
+        _ => return Err("bad_move"),
+    };
+    let is_clone = {
+        let (df, dr) = ((from_e % 7) as i8 - (to_e % 7) as i8, (from_e / 7) as i8 - (to_e / 7) as i8);
+        df.abs().max(dr.abs()) <= 1
+    };
+    let b = Board::from_occ(own, opp, 0, 0);
+    // D2165: slice-standard semantics (slicepol legal_move_count): RAW legal_moves() >= 2.
+    // Dedup collapses multi-source clones (the two Arm-A rows: raw 2-3, dedup 1); the slice
+    // keeps them, so the loader must too. The dedup list below is only for label matching.
+    if b.legal_moves().len() < 2 {
+        return Err("few_moves");
+    }
+    b.legal_moves_dedup_into(ml);
+    if ml.is_empty() {
+        return Err("few_moves");
+    }
+    // clones: the writer's from-square need not be the dedup canonical source; match like the
+    // training label does (to + clone-ness, from only for jumps) and train the canonical move.
+    ml.iter()
+        .find(|m| m.to == to_e && m.is_clone() == is_clone && (m.is_clone() || m.from == from_e))
+        .map(|m| (own, opp, m.from, m.to))
+        .ok_or("illegal_move")
+}
+
+/// D2151: per-epoch D4 orientation index for a kind-0 sample (seeded by epoch + train index, so every
+/// epoch sees a deterministic-but-different orientation; stable across --resume since it keys on `ep`).
+fn d4_epoch_k(ep: usize, gi: u64) -> usize {
+    let mut h = (ep as u64 + 1).wrapping_mul(0xBF58_476D_1CE4_E5B9) ^ (gi + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    h ^= h >> 29;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^= h >> 32;
+    (h % 8) as usize
+}
+
+/// D2151: D4 transform of a hard sample (board + label move). k = 0 is the identity; non-hard kinds pass through.
+fn d4_augment(s: &S, k: usize) -> S {
+    if k == 0 || s.kind != 0 {
+        return *s;
+    }
+    let sq = |q: u8| crate::geom::transform_bb(1u64 << q, k).trailing_zeros() as u8;
+    S {
+        own: crate::geom::transform_bb(s.own, k),
+        opp: crate::geom::transform_bb(s.opp, k),
+        from: sq(s.from),
+        to: sq(s.to),
+        ..*s
+    }
+}
+
 pub fn run(args: &[String]) -> ExitCode {
     let Some(net_path) = arg(args, "--net") else {
-        eprintln!("usage: ti policy2 --net NET.tnn --games a.tgam|a.jsonl[,..] [--kata DIR[,DIR]] --pat k3c [--init POL.bin] --out-bin OUT.bin [--lr 0.003] [--pat-lr 0.01] [--kata-w 1] [--games-w 1] [--patience 4] [--max-samples N]");
+        eprintln!("usage: ti policy2 --net NET.tnn --games a.tgam|a.jsonl[,..] [--roots-tsv A.tsv[,..]] [--kata DIR[,DIR]] --pat k3c [--init POL.bin] --out-bin OUT.bin [--lr 0.003] [--pat-lr 0.01] [--kata-w 1] [--games-w 1] [--patience 4] [--max-samples N]");
         return ExitCode::from(2);
     };
     let _ = net_path; // dim 0: the head reads no accumulator (the net only fixes which head the file belongs to)
     let files: Vec<String> = arg(args, "--games").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
+    let roots_files: Vec<String> = arg(args, "--roots-tsv").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
     let kata_dirs: Vec<String> = arg(args, "--kata").unwrap_or_default().split(',').filter(|s| !s.is_empty()).map(String::from).collect();
     let pat_kind = arg(args, "--pat").unwrap_or_else(|| "k3c".into());
     let use_pat = pat_kind == "k3" || pat_kind == "k3c";
@@ -814,7 +890,7 @@ pub fn run(args: &[String]) -> ExitCode {
     }
     crate::genguard::announce("policy2", &exp);
     let out_bin_path = arg(args, "--out-bin").unwrap_or_default();
-    if let Err(e) = crate::genguard::check_inputs("policy2", &exp, files.iter().map(String::as_str))
+    if let Err(e) = crate::genguard::check_inputs("policy2", &exp, files.iter().map(String::as_str).chain(roots_files.iter().map(String::as_str)))
         .and_then(|_| crate::genguard::check_output("policy2", &exp, &out_bin_path))
     {
         eprintln!("{e}");
@@ -1012,6 +1088,68 @@ pub fn run(args: &[String]) -> ExitCode {
         }
         eprintln!("{f}: {got} positions");
     }
+    // D2151: roots rows carry no game future, so advantage weights cannot apply -- train flat.
+    if !roots_files.is_empty() && adv_lambda.is_some() {
+        eprintln!("policy2: --roots-tsv with --adv-lambda is refused (roots rows carry no game future for advantage weights); train flat");
+        return ExitCode::from(2);
+    }
+    // D2151: slice roots (--roots-tsv A.tsv,..): 16-col armD roots (game,ply,occ0,occ1,turn,stones,score,depth,nodes,ms,move,code,tier,reason,decision,rolled_from).
+    // Boards are D4-canonical mover-first (turn 0); the label is the search-best move. kind 0 like game moves; val = file-row % 10 == 0.
+    // Orientation diversity comes from the per-epoch D4 augmentation in the block producer below: canonical-only rows
+    // would otherwise blind the orientation-sensitive k3c tables to 7/8 of real positions.
+    let mut n_roots = 0usize;
+    let mut n_roots_val = 0usize;
+    let (mut n_bad_hex, mut n_bad_move, mut n_illegal, mut n_few) = (0usize, 0usize, 0usize, 0usize);
+    let mut bad_rows: Vec<String> = Vec::new();
+    let mut roots_row: u64 = 0;
+    for f in &roots_files {
+        let txt = match fs::read_to_string(f) {
+            Ok(t) => t,
+            Err(e) => {
+                eprintln!("policy2: {f}: {e}");
+                return ExitCode::from(2);
+            }
+        };
+        let mut got = 0usize;
+        for line in txt.lines().skip(1) {
+            if line.trim().is_empty() {
+                continue;
+            }
+            roots_row += 1;
+            match parse_roots_row(line, &mut ml) {
+                Ok((o0, o1, from, to)) => {
+                    let val = roots_row % 10 == 0;
+                    if val {
+                        n_roots_val += 1;
+                    }
+                    ss.push(S { own: o0, opp: o1, from, to, kind: 0, sel: 255, kn: 0, val, ko: 0, aw: 1.0, up: 0 });
+                    got += 1;
+                }
+                Err(reason) => {
+                    match reason {
+                        "bad_hex" => n_bad_hex += 1,
+                        "bad_move" => n_bad_move += 1,
+                        "illegal_move" => n_illegal += 1,
+                        _ => n_few += 1,
+                    }
+                    if bad_rows.len() < 5 {
+                        bad_rows.push(format!("{f}:{roots_row}:{reason}: {}", line.chars().take(90).collect::<String>()));
+                    }
+                }
+            }
+        }
+        n_roots += got;
+        eprintln!("{f}: {got} root positions");
+    }
+    eprintln!("roots-tsv: {n_roots} positions, {n_roots_val} val (bad_hex {n_bad_hex}, bad_move {n_bad_move}, illegal {n_illegal}, few-moves {n_few})");
+    // D2153 (Neo verdict): slice files are pre-cleaned, so any bad/illegal/few-moves row is a reader bug: refuse.
+    if n_bad_hex + n_bad_move + n_illegal + n_few > 0 {
+        eprintln!("policy2: --roots-tsv REFUSED: bad rows, not skipped (fix the reader, the slices are clean):");
+        for r in &bad_rows {
+            eprintln!("  {r}");
+        }
+        return ExitCode::from(2);
+    }
     if let (Some(l), true) = (adv_lambda, adv_n > 0) {
         // Scale to mean 1 so `--games-w` keeps its meaning against the Kata rows.
         let mean = ss.iter().map(|s| s.aw as f64).sum::<f64>() / ss.len() as f64;
@@ -1071,7 +1209,7 @@ pub fn run(args: &[String]) -> ExitCode {
     println!("kata: {} files: {} train files STREAMED per epoch, val {} rows (stage0 {} stage1 {}) from every 10th file (cap {}), {} bad", kf.len(), train_files.len(), nk0 + nk1, nk0, nk1, kata_val_max, bad);
     let nval = ss.iter().filter(|s| s.val).count();
     println!(
-        "in RAM: games {} + kata val {} = {} samples (val {}), kpool {} entries, ~{} MB; train blocks = 1 Kata file + its share of the game rows",
+        "in RAM: games+roots {} (roots {n_roots}) + kata val {} = {} samples (val {}), kpool {} entries, ~{} MB; train blocks = 1 Kata file + its share of the game rows",
         n_games, nk0 + nk1, ss.len(), nval, kpool.len(),
         (ss.len() * std::mem::size_of::<S>() + kpool.len() * 4) / 1_000_000
     );
@@ -1400,7 +1538,7 @@ pub fn run(args: &[String]) -> ExitCode {
         // D528 producer: decodes the next Kata file while the workers train on the current block (2 blocks max in RAM)
         let (txb, rxb) = std::sync::mpsc::sync_channel::<(Vec<S>, Vec<(u8, u16)>)>(2);
         {
-            let (tr, ss, train_files, forder) = (&tr, &ss, &train_files, forder);
+            let (tr, ss, train_files, forder, ep) = (&tr, &ss, &train_files, forder, ep);
             ps.spawn(move || {
                 let (mut bb, mut pb) = (Vec::new(), Vec::new());
                 for bi in 0..nblocks {
@@ -1409,7 +1547,13 @@ pub fn run(args: &[String]) -> ExitCode {
                         let _ = load_kata_file(&train_files[fi], &mut bss, &mut bkp, false, &mut bb, &mut pb);
                     }
                     for &gi in &tr[(bi * gper).min(tr.len())..((bi + 1) * gper).min(tr.len())] {
-                        bss.push(ss[gi as usize]);
+                        let mut s = ss[gi as usize];
+                        if s.kind == 0 {
+                            // D2151: per-epoch random 1-of-8 D4 (canonical-only roots rows must not
+                            // blind the orientation-sensitive k3c tables; game rows get the same treatment).
+                            s = d4_augment(&s, d4_epoch_k(ep, gi as u64));
+                        }
+                        bss.push(s);
                     }
                     if txb.send((bss, bkp)).is_err() {
                         break;
@@ -1750,6 +1894,97 @@ mod tests {
         assert!(should_filter_score(Some(-500), Some(-500)));
         assert!(should_filter_score(Some(mate_loss), Some(-500)));
         assert!(!should_filter_score(Some(mate_loss), None));
+    }
+
+    #[test]
+    fn d2153_roots_parse_writer_convention() {
+        // rows are written with ltc::uai (rank digit = row-from-bottom + 1, rank-mirrored vs parse_sq);
+        // the reader must decode them back to the engine squares. 100% parse rate on generated boards.
+        let mut x: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut ml = MoveList::new();
+        let mut n = 0usize;
+        for _ in 0..200 {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let occ = x & FULL49;
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            let me = occ & x;
+            let opp = occ & !me;
+            if me == 0 || opp == 0 {
+                continue;
+            }
+            let b = Board::from_occ(me, opp, 0, 0);
+            b.legal_moves_dedup_into(&mut ml);
+            if ml.len() < 2 {
+                continue;
+            }
+            let m = ml.move_at((x % ml.len() as u64) as usize);
+            let txt = crate::ltc::uai(m);
+            let row = format!("7\t3\t{me:016x}\t{opp:016x}\t0\t30\t25\t9\t20000\t100\t{txt}\t0\tARMD\tR1\tkeep\t-");
+            let mut ml2 = MoveList::new();
+            let p = parse_roots_row(&row, &mut ml2);
+            assert!(p.is_ok(), "writer row rejected: {txt}");
+            let (o0, o1, f, t) = p.unwrap();
+            assert_eq!((o0, o1), (me, opp));
+            // training label must equal the dedup move (clone: canonical from)
+            let dm = ml.iter().find(|q| q.to == t && q.is_clone() == m.is_clone() && (q.is_clone() || q.from == f));
+            assert!(dm.is_some(), "label not in legal list: {txt}");
+            assert_eq!((dm.unwrap().from, dm.unwrap().to), (f, t));
+            n += 1;
+        }
+        assert!(n >= 100, "too few generated boards with moves");
+        // turn 1 rows swap to mover-first, move unchanged
+        let b = Board::start();
+        b.legal_moves_dedup_into(&mut ml);
+        let m = ml.move_at(0);
+        let txt = crate::ltc::uai(m);
+        let row0 = format!("7\t3\t{:016x}\t{:016x}\t0\t4\t25\t9\t20000\t100\t{txt}\t0\tARMD\tR1\tkeep\t-", b.me(), b.opp());
+        let row1 = format!("7\t3\t{:016x}\t{:016x}\t1\t4\t25\t9\t20000\t100\t{txt}\t0\tARMD\tR1\tkeep\t-", b.opp(), b.me());
+        let mut ml3 = MoveList::new();
+        let mut ml4 = MoveList::new();
+        assert_eq!(parse_roots_row(&row0, &mut ml3), parse_roots_row(&row1, &mut ml4));
+        // bad hex refused, bad move refused
+        let mut ml4 = MoveList::new();
+        assert_eq!(parse_roots_row("7\t3\tZZZ\t0000000000000000\t0\t4\t25\t9\t1\t100\ta1\t0", &mut ml4), Err("bad_hex"));
+        assert_eq!(parse_roots_row("7\t3\tfffffffffffffff8\t0000000000000007\t0\t4\t25\t9\t1\t100\tzz\t0", &mut ml4), Err("bad_move"));
+    }
+
+    #[test]
+    fn d2151_roots_d4_augment_moves_with_board() {
+        let b = Board::start();
+        let mut ml = MoveList::new();
+        b.legal_moves_dedup_into(&mut ml);
+        assert!(ml.len() >= 2);
+        let m = ml.move_at(0);
+        let s = S { own: b.me(), opp: b.opp(), from: m.from, to: m.to, kind: 0, sel: 255, kn: 0, val: false, ko: 0, aw: 1.0, up: 0 };
+        for k in 0..8 {
+            let a = d4_augment(&s, k);
+            assert_eq!(a.own, crate::geom::transform_bb(s.own, k));
+            assert_eq!(a.opp, crate::geom::transform_bb(s.opp, k));
+            let sq = |q: u8| crate::geom::transform_bb(1u64 << q, k).trailing_zeros() as u8;
+            assert_eq!((a.from, a.to), (sq(s.from), sq(s.to)));
+            // the augmented label is legal on the augmented board, clone-ness preserved
+            let ab = Board::from_occ(a.own, a.opp, 0, 0);
+            let mut ml2 = MoveList::new();
+            ab.legal_moves_dedup_into(&mut ml2);
+            assert!(
+                ml2.iter().any(|x| x.to == a.to && x.is_clone() == m.is_clone() && (x.is_clone() || x.from == a.from)),
+                "k={k}: augmented label not legal on augmented board"
+            );
+        }
+        // kind 1 passes through untouched
+        let ks = S { kind: 1, ..s };
+        assert_eq!(d4_augment(&ks, 3).own, s.own);
+        // deterministic per (ep, gi)
+        assert_eq!(d4_epoch_k(3, 42), d4_epoch_k(3, 42));
+        let mut seen = std::collections::HashSet::new();
+        for gi in 0..64 {
+            seen.insert(d4_epoch_k(0, gi));
+        }
+        assert!(seen.len() > 1, "epoch orientations never vary");
     }
 
     #[test]

@@ -5,3 +5,4 @@
 pub mod ticore;
 pub mod flags;
 pub mod ids;
+pub mod hubstamp;

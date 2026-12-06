@@ -3587,8 +3587,8 @@ pub(crate) fn legacy_labels_blocked(n_legacy_ltc: u64, exp: &Option<String>, all
 }
 
 /// D1695 (user order 2026-11-25): `ti data ltc-merge` — the separate merge step `ti ltc` documents (D1618).
-/// `--labels F.tsv` = `ti ltc` output. Every base row whose side-to-move-first position (`pos_key(occ0, occ1, 0)`, the
-/// same join `ti keyjoin` uses) carries a label gets cp = the LTC score and relabel_src = 5 (= LTC). cp5k, proof_kind,
+/// `--labels F.tsv` = `ti ltc` output. D2150: the join is by D4 class (`d4_key`, the canonical form the queue
+/// and the labels carry): every base row whose D4 class has a label gets cp = the LTC score and relabel_src = 5 (= LTC). cp5k, proof_kind,
 /// outcome, wsum, p3, zx and stm are NEVER touched (cp5k already holds the 5k/15k label of every row: `ti data stats`).
 /// Rows that are proven (proof_kind != 0, or |cp| >= 98000) are skipped, and mate labels (|score| >= 98000, the proof
 /// sentinel) are never used as cp. The held-out tail file is read first: any label position inside it aborts the run
@@ -3599,7 +3599,7 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
     const PROVEN: f32 = 98_000.0;
     let f = crate::flag_str;
     let (Some(base), Some(labels), Some(tail)) = (f(args, "--base"), f(args, "--labels"), f(args, "--tail")) else {
-        eprintln!("usage: ti data ltc-merge --base STEM --labels F.tsv --tail T.tdat (--out D.tdif | --dry-run) [--report STEM] [--limit N] [--expect-rows N]");
+        eprintln!("usage: ti data ltc-merge --base STEM --labels F.tsv --tail T.tdat (--out D.tdif | --dry-run) [--report STEM] [--limit N] [--expect-rows N] [--exclude-tail]");
         return ExitCode::FAILURE;
     };
     let out = f(args, "--out");
@@ -3638,6 +3638,7 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
         let mut map: HashMap<u64, i32> = HashMap::new();
         let (mut n_lines, mut n_mate, mut n_dup, mut n_bad, mut n_stc_tag, mut n_nodes_samp, mut n_stc_nodes, mut n_armd, mut n_legacy_ltc) =
             (0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64);
+        let (mut n_turn1, mut n_tail_excl) = (0u64, 0u64);
         for line in txt.lines().skip(1).take(limit.min(usize::MAX as u64) as usize) {
             n_lines += 1;
             let c: Vec<&str> = line.split('\t').collect();
@@ -3680,7 +3681,11 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
                 n_mate += 1;
                 continue;
             }
-            match map.entry(pos_key(o0, o1, 0)) {
+            // D2150: labels carry D4-canonical mover-first boards (queue writes cm,co,turn 0); join by D4 class.
+            if c.get(4).is_some_and(|s| s.trim() != "0") {
+                n_turn1 += 1;
+            }
+            match map.entry(d4_key(o0, o1, 0)) {
                 std::collections::hash_map::Entry::Vacant(e) => {
                     e.insert(sc);
                 }
@@ -3710,11 +3715,27 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
         let ntail = (tb.len() / REC) as u64;
         let mut tailset: HashSet<u64> = HashSet::with_capacity(ntail as usize);
         for c in tb.chunks_exact(REC) {
-            tailset.insert(pos_key(u64::from_le_bytes(c[0..8].try_into().unwrap()), u64::from_le_bytes(c[8..16].try_into().unwrap()), 0));
+            tailset.insert(d4_key(
+                u64::from_le_bytes(c[0..8].try_into().unwrap()),
+                u64::from_le_bytes(c[8..16].try_into().unwrap()),
+                c[40],
+            ));
         }
-        let tail_hits = map.keys().filter(|k| tailset.contains(k)).count();
+        let tail_hit_keys: Vec<u64> = map.keys().filter(|k| tailset.contains(k)).cloned().collect();
+        let tail_hits = tail_hit_keys.len() as u64;
         if tail_hits > 0 {
-            return Err(format!("{tail_hits} of {} usable label positions are in the held-out tail {}; refusing (nothing written)", map.len(), tdat(&tail)));
+            if crate::has_flag(args, "--exclude-tail") {
+                for k in &tail_hit_keys {
+                    map.remove(k);
+                }
+                n_tail_excl = tail_hits;
+                eprintln!(
+                    "ltc-merge: excluded {tail_hits} D4 tail-hitting label positions (--exclude-tail): {}",
+                    tail_hit_keys.iter().take(8).map(|k| format!("{k:016x}")).collect::<Vec<_>>().join(",")
+                );
+            } else {
+                return Err(format!("{tail_hits} of {} usable label positions are in the held-out tail {}; refusing (nothing written; pass --exclude-tail to drop them and continue)", map.len(), tdat(&tail)));
+            }
         }
         // base scan: cp -> LTC score, relabel_src -> 5; every other byte stays, so cp5k / proof_kind / outcome survive
         let mut rd = BufReader::with_capacity(1 << 22, File::open(&path).map_err(|e| format!("{path}: {e}"))?);
@@ -3745,7 +3766,11 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
             ha = fnv_step(ha, &buf[..n * REC]);
             for i in 0..n {
                 let x = &mut buf[i * REC..(i + 1) * REC];
-                let k = pos_key(u64::from_le_bytes(x[0..8].try_into().unwrap()), u64::from_le_bytes(x[8..16].try_into().unwrap()), 0);
+                let k = d4_key(
+                    u64::from_le_bytes(x[0..8].try_into().unwrap()),
+                    u64::from_le_bytes(x[8..16].try_into().unwrap()),
+                    x[40],
+                );
                 let Some(&sc) = map.get(&k) else { continue };
                 matched += 1;
                 let old = f32::from_le_bytes(x[20..24].try_into().unwrap());
@@ -3802,8 +3827,8 @@ pub fn run_ltc_merge(args: &[String]) -> ExitCode {
         }
         let mean = if relabelled == 0 { 0.0 } else { dsum / relabelled as f64 };
         let s = format!(
-            "labels {labels}: {n_lines} lines ({n_mate} mate |score|>=98000 skipped, {n_dup} duplicate, {n_bad} unparsable, {n_armd} ARMD-tier) -> {} usable positions\n\
-             tail {}: {ntail} rows; usable label positions in the tail {tail_hits} (guard: must be 0)\n\
+            "labels {labels}: {n_lines} lines ({n_mate} mate |score|>=98000 skipped, {n_dup} duplicate, {n_bad} unparsable, {n_armd} ARMD-tier, {n_turn1} turn!=0) -> {} usable positions (tail-excluded {n_tail_excl})\n\
+             tail {}: {ntail} rows; usable label positions in the tail {tail_hits} (guard: 0, or excluded via --exclude-tail)\n\
              base {path} [fnv {ha:016X}] {rows} rows ({la} B); matched {matched}: relabelled {relabelled}, already LTC {unchanged}, \
              skipped proof_kind!=0 {skipped_pk}, skipped |cp|>=98000 {skipped_cp}; |cp_new-cp_old| mean {mean:.1}, >=500 cp {dbig}\n\
              {} {hb:016X} ({} rows)",

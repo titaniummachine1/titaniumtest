@@ -7,6 +7,17 @@ mod botzchal;
 
 use std::process::ExitCode;
 
+use ti_common::hubstamp::{self, Meta};
+
+const HUB_META: Meta = Meta {
+    build_id: env!("TI_HUB_BUILD_ID"),
+    git_head: env!("TI_HUB_GIT_HEAD"),
+    tree_hash: env!("TI_HUB_TREE_HASH"),
+    built_at: env!("TI_HUB_BUILT_AT"),
+    profile: env!("TI_HUB_PROFILE"),
+    root: env!("TI_HUB_ROOT"),
+};
+
 /// Locate the sibling worker binary: next to this exe, else PATH.
 fn worker_exe() -> std::path::PathBuf {
     if let Ok(me) = std::env::current_exe() {
@@ -57,6 +68,13 @@ fn botzone_challenge_help() -> &'static str {
 
 fn main() -> ExitCode {
     let argv: Vec<String> = std::env::args().collect();
+    if let Some(code) = hubstamp::handle_meta_args(&argv, &HUB_META) {
+        return code;
+    }
+    if let Err(e) = hubstamp::verify_current_exe(&HUB_META) {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
+    }
     let sub = argv.get(1).map(|s| s.as_str()).unwrap_or("");
     if sub == "botzone-challenge" {
         let rest = &argv[2..];

@@ -15,6 +15,7 @@ clap = { version = "4", features = ["derive"] }
 titanium = { git = "https://github.com/titaniummachine1/titanium-ataxx", rev = "0120fd12" }
 flate2 = "1.1"
 serde_json = "1"
+fs2 = "0.4"
 turso = { version = "=0.8.3", default-features = false }
 bullet-trainer = { git = "https://github.com/jw1912/bullet", rev = "da426a49b2a4b79a55a87031cd51c89bdf1ff030", optional = true }
 bullet-compiler = { git = "https://github.com/jw1912/bullet", rev = "da426a49b2a4b79a55a87031cd51c89bdf1ff030", optional = true }

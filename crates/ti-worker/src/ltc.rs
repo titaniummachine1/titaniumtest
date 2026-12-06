@@ -50,7 +50,7 @@ fn board_str(b: &Board) -> String {
     s
 }
 
-fn uai(m: Move) -> String {
+pub(crate) fn uai(m: Move) -> String {
     const F: [char; 7] = ['a', 'b', 'c', 'd', 'e', 'f', 'g'];
     if m.is_pass() {
         return "0000".into();
@@ -67,12 +67,25 @@ fn key(b: &Board) -> u64 {
 pub fn run(args: &[String]) -> Result<(), String> {
     let f = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let n = |k: &str, d: u64| -> u64 { f(k).and_then(|v| v.parse().ok()).unwrap_or(d) };
+    // D2290 (Gemini canary): --cold-labels restores the per-position searcher reset so the
+    // canary can score an identical frozen position set warm (D2162 default) and cold
+    // (pre-D2162 reference). Same process-wide switch ti gen uses; set before any label call.
+    if args.iter().any(|a| a == "--cold-labels") {
+        crate::armlabel::COLD_LABELS.store(true, Relaxed);
+    }
+    // D2293: --cold-from-ply N labels plies >= N cold (fresh searcher per position), warm
+    // before. Same switch ti gen uses; set before any label call.
+    if n("--cold-from-ply", 0) > 0 {
+        let v = n("--cold-from-ply", 0);
+        crate::armlabel::COLD_FROM_PLY.store(v as u32, Relaxed);
+        eprintln!("ltc: cold labels from ply {} (warm before; D2293 selective cold)", v);
+    }
     // D1700: Stage 2 of the hybrid labeler reads an explicit target list (the .zxlabels.tsv DROPS) instead of games
     if f("--targets").is_some() {
         return run_targets(args);
     }
     let spec = f("--tgam").ok_or(
-        "usage: ti ltc --tgam DIR|a.tgam[,..] --out STEM [--ti EXE] [--ms 1000] [--threads 1] [--min-stones 40] [--limit-games N]",
+        "usage: ti ltc --tgam DIR|a.tgam[,..] --out STEM [--ti EXE] [--ms 1000] [--threads 1] [--min-stones 40] [--limit-games N] [--cold-labels]",
     )?;
     let out = f("--out").ok_or("ltc: --out STEM is required")?;
     let ti = f("--ti").unwrap_or_else(|| "C:/gitProjects/mainpromo-ataxx/target/x86_64-pc-windows-gnu/release/titanium-cli.exe".into());
@@ -465,7 +478,7 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         .filter(|&&(o0, o1, turn, _)| {
             let (me, opp) = if turn == 0 { (o0, o1) } else { (o1, o0) };
             tailset.contains(&crate::gamedata::pos_key(me, opp, 0))
-                || taild4.contains(&crate::gamedata::d4_key(o0, o1, turn))
+                || taild4.contains(&crate::gamedata::d4_key(me, opp, turn))
         })
         .count();
     if hits > 0 {
@@ -624,14 +637,22 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     // IS a label. Spawned `ti serve` children (non-armD path) get --no-smallnet-prune
     // explicitly (see Uai::spawn). armlabel.rs itself untouched (D1986 freeze holds).
     if use_armd {
-        titanium::search::set_smallnet_child_prune(false);
+        titanium::search::set_fut_sn(false);
     }
     assert!(
-        !use_armd || !titanium::search::smallnet_child_prune_enabled(),
+        !use_armd || !titanium::search::fut_sn_on(),
         "ti ltc armD requires smallnet_child_prune OFF (SmallNet ON poisons training labels)"
     );
     if use_armd {
         eprintln!("search_config: smallnet_child_prune=OFF (full BigNet child eval; LMR/NMP active)");
+    }
+    // Step-0 item 1 (D2180): pin the explicit label knob table (same guarantee
+    // as ti gen: future knobs_main.txt match-tuning cannot drift label trees).
+    if use_armd {
+        if let Err(e) = crate::genguard::pin_label_knobs() {
+            return Err(format!("ltc: label knob pin: {e}"));
+        }
+        eprintln!("label_knobs: pinned explicit label table (Step-0 D2180; future knobs_main.txt match-tuning cannot drift ti ltc labels)");
     }
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -685,7 +706,7 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                         let (abs0, abs1) = if turn == 0 { (o0, o1) } else { (o1, o0) };
                         let se = label_se.as_mut().expect("armD searcher");
                         let lt0 = std::time::Instant::now();
-                        let lab = crate::armlabel::label_position(se, nn, abs0, abs1, turn);
+                        let lab = crate::armlabel::label_position_ply(se, nn, abs0, abs1, turn, ply as u32);
                         let ms_taken = lt0.elapsed().as_millis() as u64;
                         n_armd_nodes.fetch_add(lab.nodes, Relaxed);
                         *armd_reasons.lock().unwrap().entry(lab.reason.to_string()).or_insert(0) += 1;

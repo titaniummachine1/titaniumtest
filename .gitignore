@@ -1,5 +1,13 @@
 /target
+/dist
 *.pdb
 *.log
 .cargo/
 target_*/
+
+# D2296: local scratch (canary data, experiments, side build caches) - never commit
+data/
+experiments/
+target-p0/
+target-p0d/
+
