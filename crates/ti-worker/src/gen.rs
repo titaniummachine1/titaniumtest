@@ -55,6 +55,10 @@ use titanium::{Board, Move, MoveList, SearchLimits, Searcher};
 
 const MATE_BOUND: i32 = MATE - 2000;
 
+/// D2299: serializes the global ECACHE_BITS flip during label-searcher construction so the
+/// 6 gen threads never leak the 2^15 ecache into a play searcher (see the construction site).
+pub(crate) static ECACHE_LOCK: Mutex<()> = Mutex::new(());
+
 use crate::dag::{move_text, seq_child, seq_code, seq_root, SeqDag};
 
 /// Guard `.tbst`/`.tgam` training labels against partial-iteration phantom mates (`D1713`).
@@ -342,16 +346,16 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     // shared state. --no-opening-walk restores the legacy stateful DAG exclusion.
     let seed: u64 = crate::flag_u64(args, "--seed").unwrap_or(0x243F_6A88_85A3_08D3);
     let walk = !crate::has_flag(args, "--no-opening-walk");
-    // D2162b: --cold-labels restores per-position TT resets (canary/parity mode; default warm).
+    // D2162b: --cold-labels is now a no-op (labeler is always cold by default per D2299).
     if crate::has_flag(args, "--cold-labels") {
         crate::armlabel::COLD_LABELS.store(true, Ordering::Relaxed);
     }
-    // D2293: --cold-from-ply N labels plies >= N cold (fresh searcher per position) and keeps
-    // earlier plies warm. 0/absent = off. Only meaningful together with armD labels.
+    // D2299: --cold-from-ply N (N>0) keeps plies < N warm (cheaper fallback for the canary);
+    // default 0 = always cold. Wired so the ABBA canary can fall back without a rebuild.
     if let Some(v) = crate::flag_u64(args, "--cold-from-ply") {
         if use_armd && v > 0 {
             crate::armlabel::COLD_FROM_PLY.store(v as u32, Ordering::Relaxed);
-            eprintln!("gen: cold labels from ply {} (warm before; D2293 selective cold)", v);
+            eprintln!("gen: warm plies < {}, cold plies >= {} (D2299 fallback)", v, v);
         }
     }
     if fixed_budget_needs_experiment(unsafe_fixed, explicit_nodes, &exp) {
@@ -572,7 +576,19 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                     // untouched by design); entries age out by depth/empties replacement instead.
                     let mut searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
                     searcher.set_nnue(net);
-                    let mut label_searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
+                    // D2299: label searcher gets a SMALL cold TT (2^17 6-way ~2.2 MB) AND a small
+                    // ecache (2^15 x 8B = 256 KB) so the per-position reset clears ~2.5 MB, not
+                    // 34 MB. ECACHE_BITS is a GLOBAL read at Searcher construction and 6 threads
+                    // construct concurrently, so the flip is done under a lock that also restores
+                    // 22 before release (play searchers keep the full ecache; no cross-thread leak).
+                    let label_tt_bits = crate::flag_u64(args, "--label-tt-bits").unwrap_or(17).clamp(10, 25) as usize;
+                    let mut label_searcher = {
+                        let _g = ECACHE_LOCK.lock().unwrap();
+                        titanium::search::set_ecache_bits(15);
+                        let ls = Searcher::with_tt_bits_unconfigured(label_tt_bits); // D2299 small cold TT + small ecache
+                        titanium::search::set_ecache_bits(22); // restore default before releasing the lock
+                        ls
+                    };
                     label_searcher.set_nnue(net);
                     // moves (codes) already played after this sequence: the DAG + games in flight
                     // code -> number of games that played it (DAG + in flight)

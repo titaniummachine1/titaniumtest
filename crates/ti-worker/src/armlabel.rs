@@ -515,29 +515,30 @@ fn decide(
 /// canary/parity runs; it must be set before any label call in the process.
 pub static COLD_LABELS: AtomicBool = AtomicBool::new(false);
 
-/// D2293 (counsel order): selective cold labeling. When `COLD_FROM_PLY > 0`, every
-/// position whose ply is at or beyond that value gets a fresh searcher (cold TT), while
-/// earlier plies stay warm. The D2290 canary showed the warm parent->child TT graft is
-/// clean through ply 40 (5-7 cp MAE) but compresses late-ply scores (44.6 cp at ply 41+,
-/// slope 0.92); cold labeling restores the un-grafted score. Set via `--cold-from-ply N`
-/// in ti gen (0 = off, the default). Must be set before any label call in the process.
+/// D2299 (counsel): selective-cold override. Default 0 = ALWAYS cold (the quality standard).
+/// `--cold-from-ply N` (N>0) labels only plies >= N cold and keeps earlier plies warm, so the
+/// 6-thread ABBA canary can fall back to a cheaper warm-early/cold-late mix WITHOUT a rebuild
+/// if always-cold costs too many nodes on the wide-branching plies 8..39. Set before any label.
 pub static COLD_FROM_PLY: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 
-/// True when this ply must be labeled cold (selective-cold mode).
+/// True when this ply must be labeled cold. Default (COLD_FROM_PLY==0) => always cold.
 #[inline]
 fn cold_for_ply(ply: u32) -> bool {
     let from = COLD_FROM_PLY.load(Ordering::Relaxed);
-    from > 0 && ply >= from
+    from == 0 || ply >= from
 }
 
 pub fn label_position(se: &mut Searcher, nn: &Nnue, occ0: u64, occ1: u64, turn: u8) -> ArmDLabel {
     label_position_ply(se, nn, occ0, occ1, turn, 0)
 }
 
-/// D2293: ply-aware entry. `ply` = position ply inside its game (0 for callers that do
-/// not track it, e.g. offline relabeling of scattered targets). Cold behavior:
-/// COLD_LABELS forces every position cold; otherwise positions with ply >= COLD_FROM_PLY
-/// are labeled cold and the rest warm.
+/// D2299 (counsel hostile review, user order: quality over quantity): the labeler is ALWAYS
+/// cold. Every labeled position gets a fresh searcher reset (small dedicated TT, see the
+/// tt_bits the callers pass) so NO parent->child warm-TT graft contaminates the label at any
+/// ply. The D2290 canary proved warm reuse compresses late-ply scores (slope 0.92, 44.6 cp
+/// MAE at ply 61+) and the review showed even plies 0..39 carry parent->child echo bias; the
+/// 6x "cold cost" was a myth (60% cold = +7% nodes). `ply` is kept for call-site compat and
+/// diagnostics only. `COLD_LABELS` is retained for the parity test but is now the default.
 pub fn label_position_ply(
     se: &mut Searcher,
     nn: &Nnue,
@@ -546,6 +547,7 @@ pub fn label_position_ply(
     turn: u8,
     ply: u32,
 ) -> ArmDLabel {
+    // Always cold by default (COLD_FROM_PLY==0); --cold-from-ply N>0 keeps plies < N warm.
     if COLD_LABELS.load(Ordering::Relaxed) || cold_for_ply(ply) {
         se.reset_for_new_game();
     }

@@ -73,12 +73,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if args.iter().any(|a| a == "--cold-labels") {
         crate::armlabel::COLD_LABELS.store(true, Relaxed);
     }
-    // D2293: --cold-from-ply N labels plies >= N cold (fresh searcher per position), warm
-    // before. Same switch ti gen uses; set before any label call.
+    // D2299: --cold-from-ply N (N>0) keeps plies < N warm; default 0 = always cold.
     if n("--cold-from-ply", 0) > 0 {
         let v = n("--cold-from-ply", 0);
         crate::armlabel::COLD_FROM_PLY.store(v as u32, Relaxed);
-        eprintln!("ltc: cold labels from ply {} (warm before; D2293 selective cold)", v);
+        eprintln!("ltc: warm plies < {}, cold plies >= {} (D2299 fallback)", v, v);
     }
     // D1700: Stage 2 of the hybrid labeler reads an explicit target list (the .zxlabels.tsv DROPS) instead of games
     if f("--targets").is_some() {
@@ -661,7 +660,17 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                 // from the SAME code path as ti gen — an external serve binary cannot guarantee
                 // bit-identical iteration boundaries (D24 canary requirement).
                 let mut label_se = if use_armd {
-                    let mut se = titanium::search::Searcher::with_tt_bits_unconfigured(crate::genguard::standard().tt_bits);
+                    // D2299: small cold TT (default 2^17) + small ecache (2^15) under the global-flip
+                    // lock (ECACHE_BITS is global; ltc threads construct concurrently), restore 22 after.
+                    // --label-tt-bits N overrides the TT size for the cold-vs-smallTT canary.
+                    let ltb = n("--label-tt-bits", 17).clamp(10, 25) as usize;
+                    let mut se = {
+                        let _g = crate::gen::ECACHE_LOCK.lock().unwrap();
+                        titanium::search::set_ecache_bits(15);
+                        let s = titanium::search::Searcher::with_tt_bits_unconfigured(ltb);
+                        titanium::search::set_ecache_bits(22);
+                        s
+                    };
                     se.set_nnue(Some(nn));
                     Some(se)
                 } else {
