@@ -83,6 +83,9 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if f("--targets").is_some() {
         return run_targets(args);
     }
+    if crate::genguard::experiment(args).is_none() {
+        return Err("ltc: `--tgam` legacy serve mode bypasses armD, D2078 smallnet_child_prune=OFF, and D2299 cold labeling; pass `--targets ...` (standard D24 armD path) or `--experiment NAME`".into());
+    }
     let spec = f("--tgam").ok_or(
         "usage: ti ltc --tgam DIR|a.tgam[,..] --out STEM [--ti EXE] [--ms 1000] [--threads 1] [--min-stones 40] [--limit-games N] [--cold-labels]",
     )?;

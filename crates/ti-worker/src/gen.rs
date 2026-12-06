@@ -530,6 +530,8 @@ pub fn run_gen(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
+    let label_tt_bits = crate::flag_u64(args, "--label-tt-bits").unwrap_or(17).clamp(10, 25) as usize;
+    let cold_from_ply = crate::flag_u64(args, "--cold-from-ply").unwrap_or(0) as u32;
     let mut id = match &engine_id {
         Some(e) => e.json(),
         None => serde_json::json!({ "identity_check": "FAILED: the engine is NOT the current main (experiment)" }),
@@ -540,6 +542,12 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     id["nodes_per_move"] = serde_json::json!(nodes);
     id["label_policy"] = serde_json::json!(if use_armd { format!("{} (D24 default)", crate::armlabel::POLICY_ID) } else { "fixed-nodes legacy (explicit opt-in; NOT D24)".to_string() });
     id["label_budget"] = serde_json::json!(if use_armd { "armD R1-R4 dynamic, 40k node fuse, depth cap min(10,empties+2)".to_string() } else { format!("fixed {nodes} nodes") });
+    if use_armd {
+        id["label_tt_bits"] = serde_json::json!(label_tt_bits);
+        id["label_ecache_bits"] = serde_json::json!(15);
+        id["cold_from_ply"] = serde_json::json!(cold_from_ply);
+        id["fut_sn_on"] = serde_json::json!(titanium::search::fut_sn_on());
+    }
     id["shard"] = serde_json::json!(shard.map(|(k, n)| format!("{k}/{n} (2-ply openings by sequence hash, D1041)")));
     id["seed"] = serde_json::json!(seed);
     id["opening_walk"] = serde_json::json!(if walk { "stateless 6..=8 plies, 50/50 clone/jump, d2<=250cp gate" } else { "off (--no-opening-walk): stateful DAG exclusion" });
@@ -574,21 +582,19 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                     // cache + killers + history persist across plies AND games; no per-ply/per-game wipe).
                     // No TT generation bump: Tt::step_age is crate-private to the engine (mainpromo
                     // untouched by design); entries age out by depth/empties replacement instead.
-                    let mut searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
-                    searcher.set_nnue(net);
-                    // D2299: label searcher gets a SMALL cold TT (2^17 6-way ~2.2 MB) AND a small
-                    // ecache (2^15 x 8B = 256 KB) so the per-position reset clears ~2.5 MB, not
-                    // 34 MB. ECACHE_BITS is a GLOBAL read at Searcher construction and 6 threads
-                    // construct concurrently, so the flip is done under a lock that also restores
-                    // 22 before release (play searchers keep the full ecache; no cross-thread leak).
-                    let label_tt_bits = crate::flag_u64(args, "--label-tt-bits").unwrap_or(17).clamp(10, 25) as usize;
-                    let mut label_searcher = {
+                    // D2299/D2303: serialize BOTH searcher constructions under ECACHE_LOCK so
+                    // sibling threads never allocate a 2^15 ecache for their play searcher while
+                    // another thread flips the process-wide ECACHE_BITS atomic.
+                    let (mut searcher, mut label_searcher) = {
                         let _g = ECACHE_LOCK.lock().unwrap();
+                        titanium::search::set_ecache_bits(22);
+                        let ps = Searcher::with_tt_bits_unconfigured(tt_bits);
                         titanium::search::set_ecache_bits(15);
                         let ls = Searcher::with_tt_bits_unconfigured(label_tt_bits); // D2299 small cold TT + small ecache
                         titanium::search::set_ecache_bits(22); // restore default before releasing the lock
-                        ls
+                        (ps, ls)
                     };
+                    searcher.set_nnue(net);
                     label_searcher.set_nnue(net);
                     // moves (codes) already played after this sequence: the DAG + games in flight
                     // code -> number of games that played it (DAG + in flight)
@@ -896,8 +902,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                         // R0-tail audit: the leader at the trigger must win; a flip means the
                         // trigger fired on a position that was not actually decided (tighten it).
                         if let Some(leader) = trigger_leader {
-                            let (cb, cw) = (b.occ[0].count_ones(), b.occ[1].count_ones());
-                            if cb != cw && (if cb > cw { 0u8 } else { 1u8 }) != leader {
+                            if bx != bo && (if bx > bo { 0u8 } else { 1u8 }) != leader {
                                 cnt.tail_flip.fetch_add(1, Ordering::Relaxed);
                             }
                         }
