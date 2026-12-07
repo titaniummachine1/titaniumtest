@@ -144,9 +144,24 @@ fn run(args: &[String]) -> Result<(), String> {
         .collect::<Result<_, _>>()?;
     let warm_nodes: Option<u64> = flag(args, "--warm-nodes").and_then(|x| x.parse().ok());
     let warm_iters: usize = if warm_nodes.is_some() { flag(args, "--warm-iters").and_then(|x| x.parse().ok()).unwrap_or(100) } else { 0 };
-    // floor 5000 nodes per move (LAWS D20, user D1635: lower budgets overfit margins)
-    if nodes.iter().chain(warm_nodes.iter()).any(|&n| n < 5000) {
-        return Err("--nodes / --warm-nodes entries must be >= 5000 (LAWS D20, user D1635: lower budgets overfit)".into());
+    let pairs: usize = flag(args, "--pairs").and_then(|x| x.parse().ok()).unwrap_or(50);
+    let iters: usize = flag(args, "--iters").and_then(|x| x.parse().ok()).unwrap_or(200);
+    // D20 (user 2026-12-07): initial warm-up >= 500 nodes/move strictly <= 100 games, then >= 5000 nodes/move
+    // so SPSA cannot overfit its search parameters on shallow budgets.
+    if nodes.iter().any(|&n| n < 5000) {
+        return Err("--nodes entries (after 100 games) must be >= 5000 (LAWS D20)".into());
+    }
+    if let Some(wn) = warm_nodes {
+        if wn < 500 {
+            return Err("--warm-nodes must be >= 500 (LAWS D20)".into());
+        }
+        let warm_games = warm_iters.saturating_mul(pairs).saturating_mul(2);
+        if wn < 5000 && warm_games > 100 {
+            return Err(format!(
+                "--warm-nodes {wn} (< 5000) exceeds the 100-game warm-up cap ({warm_iters}x{} = {warm_games} games > 100; LAWS D20)",
+                pairs * 2
+            ));
+        }
     }
     // --fitness score (default, unchanged) = match score R for every knob; --fitness stage (D1326) = each knob `name@b` is
     // moved by its own NNUE bucket's paired value-lost difference (ti insight --by-bucket, plus vs minus) blended with R.
@@ -159,8 +174,6 @@ fn run(args: &[String]) -> Result<(), String> {
     if !(stage_scale > 0.0) || !(0.0..=1.0).contains(&stage_w) {
         return Err("--stage-scale must be > 0 and --stage-weight in 0..1".into());
     }
-    let pairs: usize = flag(args, "--pairs").and_then(|x| x.parse().ok()).unwrap_or(50);
-    let iters: usize = flag(args, "--iters").and_then(|x| x.parse().ok()).unwrap_or(200);
     let threads: usize = flag(args, "--threads").and_then(|x| x.parse().ok()).unwrap_or(4);
     let book0: usize = flag(args, "--book0").and_then(|x| x.parse().ok()).unwrap_or(60000);
     let mut seed: u64 = flag(args, "--seed").and_then(|x| x.parse().ok()).unwrap_or(1) | 1;
@@ -210,7 +223,12 @@ fn run(args: &[String]) -> Result<(), String> {
     let defaults = engine_defaults(&exe)?;
     let mut theta: Vec<f64> = Vec::new();
     for k in &knobs {
-        match init_overrides.get(&k.name).copied().or_else(|| defaults.get(&k.name).copied()) {
+        match init_overrides
+            .get(&k.name)
+            .copied()
+            .or_else(|| defaults.get(&k.name).copied())
+            .or_else(|| defaults.get(&format!("{}@0", k.name)).copied())
+        {
             Some(d) => theta.push(d.clamp(k.lo, k.hi)),
             None => return Err(format!("knob '{}' is not in `{exe} tune-list`", k.name)),
         }
@@ -409,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn refuses_nodes_below_5000() {
+    fn enforces_500_warmup_100g_and_5000_main_floor() {
         let base: Vec<String> = [
             "--exe", "a", "--net", "b", "--book", "c", "--knobs", "d", "--out", "e",
         ]
@@ -422,9 +440,20 @@ mod tests {
         let err1 = run(&args1).unwrap_err();
         assert!(err1.contains("5000"), "expected 5000 floor error, got: {err1}");
 
-        let mut args2 = base;
-        args2.extend(["--nodes".into(), "5000".into(), "--warm-nodes".into(), "1000".into()]);
+        let mut args2 = base.clone();
+        args2.extend(["--nodes".into(), "5000".into(), "--warm-nodes".into(), "499".into(), "--warm-iters".into(), "1".into(), "--pairs".into(), "50".into()]);
         let err2 = run(&args2).unwrap_err();
-        assert!(err2.contains("5000"), "expected 5000 warm floor error, got: {err2}");
+        assert!(err2.contains("500"), "expected 500 warm floor error, got: {err2}");
+
+        let mut args3 = base.clone();
+        args3.extend(["--nodes".into(), "5000".into(), "--warm-nodes".into(), "500".into(), "--warm-iters".into(), "3".into(), "--pairs".into(), "25".into()]);
+        let err3 = run(&args3).unwrap_err();
+        assert!(err3.contains("100-game warm-up cap"), "expected 100-game cap error, got: {err3}");
+
+        // Valid schedule passes node validation (stops later at missing --knobs file):
+        let mut args4 = base;
+        args4.extend(["--nodes".into(), "5000".into(), "--warm-nodes".into(), "500".into(), "--warm-iters".into(), "2".into(), "--pairs".into(), "25".into()]);
+        let err4 = run(&args4).unwrap_err();
+        assert!(!err4.contains("500") && !err4.contains("warm-up cap"), "valid schedule unexpectedly rejected: {err4}");
     }
 }
