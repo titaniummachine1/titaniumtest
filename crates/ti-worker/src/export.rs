@@ -188,6 +188,9 @@ fn run_export_inner(args: &[String]) -> Result<(), String> {
     let rows = crate::flag_u64(args, "--rows").unwrap_or(200_000) as usize;
     let l2 = crate::flag_f64(args, "--l2").unwrap_or(1.0);
     let src_bytes = std::fs::read(&net_path).map_err(|e| format!("{net_path}: {e}"))?;
+    if titanium::tnn5::Tnn5::is_tnn5_magic(&src_bytes) {
+        return crate::tnn5_train::export_tnn5(args);
+    }
     let src_sha = crate::hash::short_hex(&src_bytes);
     let mut net = TrainableNet::from_tnn_bytes(&src_bytes)?;
     // provenance (D242): the source must be the file the trainer recorded, proven by re-measuring its val on the same slice

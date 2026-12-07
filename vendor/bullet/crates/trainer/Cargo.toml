@@ -1,0 +1,26 @@
+[package]
+name = "bullet-trainer"
+version = "0.1.0"
+authors = ["Jamie Whiting"]
+license = "MIT"
+rust-version = "1.87"
+edition = "2024"
+
+[dependencies]
+bullet-compiler = { path = "../compiler", version = "0.1.0" }
+bullet-gpu = { path = "../gpu", version = "0.1.0" }
+rand_xoshiro = "=0.8.1"
+rand_distr = "=0.6.0"
+
+[features]
+cuda = ["bullet-gpu/cuda"]
+rocm = ["bullet-gpu/rocm"]
+metal = ["bullet-gpu/metal"]
+
+[[example]]
+name = "ataxx"
+path = "../../examples/ataxx.rs"
+
+[[example]]
+name = "test4"
+path = "../../examples/tests/test4.rs"

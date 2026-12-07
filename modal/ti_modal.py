@@ -18,9 +18,16 @@ import os
 import modal
 
 HUB_REPO = r"C:\gitProjects\hub-tsn4"
-ENGINE = r"C:\gitProjects\mainpromo-ataxx"  # D1520: back to main 33d6ea1 (the committed hub compiles against it); engine crate the hub is patched to locally (see .cargo/config.toml)
+ENGINE = os.environ.get("TI_MODAL_ENGINE", r"C:\gitProjects\mainpromo-ataxx")  # D1520: defaults to main; override via TI_MODAL_ENGINE for experimental arch branches
 SNAP_ROOT = r"C:\gitProjects\logs\ti_snap"
-PATCH = '[patch."https://github.com/titaniummachine1/titanium-ataxx"]\ntitanium = { path = "/src/engine/crates/titanium" }\n'
+PATCH = (
+    '[patch."https://github.com/titaniummachine1/titanium-ataxx"]\n'
+    'titanium = { path = "/src/engine/crates/titanium" }\n\n'
+    '[patch."https://github.com/jw1912/bullet"]\n'
+    'bullet-trainer = { path = "/src/hub/vendor/bullet/crates/trainer" }\n'
+    'bullet-compiler = { path = "/src/hub/vendor/bullet/crates/compiler" }\n'
+    'bullet-gpu = { path = "/src/hub/vendor/bullet/crates/gpu" }\n'
+)
 CPU = float(os.environ.get("TI_CPU", "4"))  # vCPUs of the container (loader threads); the loader may be the cap, see REVIEW_NOTES N4
 RUSTFLAGS = "-C target-cpu=x86-64-v3 -L /usr/local/cuda/lib64/stubs"
 BUILD = "cd /src/hub && CUDA_PATH=/usr/local/cuda RUSTFLAGS='%s' $HOME/.cargo/bin/cargo build --release --features cuda --bin ti-worker" % RUSTFLAGS
@@ -67,7 +74,8 @@ image = (
     .add_local_file(ENGINE + r"\data\nnue\policy_main.bin", "/src/engine/data/nnue/policy_main.bin", copy=True)
     # D1520: the per-stage knob table is include_str!'d too since D1369
     .add_local_file(ENGINE + r"\data\nnue\knobs_main.txt", "/src/engine/data/nnue/knobs_main.txt", copy=True)
-    # dependency layer: only the manifests + dummy mains, so bullet/CUDA/flate2 are compiled once and cached
+    # dependency layer: only the manifests + patched bullet vendor + dummy mains, so bullet/CUDA/flate2 are compiled once and cached
+    .add_local_dir(HUB + r"\vendor", "/src/hub/vendor", copy=True, ignore=["target"])
     .add_local_file(HUB + r"\Cargo.toml", "/src/hub/Cargo.toml", copy=True)
     .add_local_file(HUB + r"\Cargo.lock", "/src/hub/Cargo.lock", copy=True)
     .add_local_file(HUB + r"\.cargo\config.toml", "/src/hub/.cargo/config.toml", copy=True)
@@ -103,7 +111,7 @@ def sh(cmd):
 # GPU fallback list (D1632): L4 is cheapest per position for --opt muon (~990k pos/s @ $0.96/h = $0.27/1B),
 # A10G is #2 (~1.01M pos/s @ $1.26/h = $0.35/1B). T4 is excluded (~497k pos/s = $0.42/1B, 2x slower & +55% cost).
 # Memory: the whole training .tdat (~2.88 GB) lives in RAM (`--ram`), 16 GiB is plenty.
-@app.function(gpu=["L4", "A10G"], cpu=CPU, memory=16384, timeout=3 * 3600, volumes={"/vol": vol})
+@app.function(gpu=["A10G", "L4"], cpu=CPU, memory=16384, timeout=6 * 3600, volumes={"/vol": vol})
 def run(tag: str, args: str, timeout_min: int = 30) -> int:
     """Run `ti <args>` under a hard `timeout`; outputs belong in /vol/runs/<tag> (the caller puts --out there)."""
     sh("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader; nproc")

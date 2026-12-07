@@ -261,7 +261,7 @@ fn run_train_inner(args: &[String]) -> Result<(), String> {
         #[cfg(feature = "gpu")]
         {
             let g = |n: &str, d: u64| crate::flag_u64(args, n).unwrap_or(d) as usize;
-            return crate::gpu::run(crate::gpu::GpuCfg {
+            let cfg = crate::gpu::GpuCfg {
                 data: f("--data").ok_or("--data required")?,
                 val: f("--val").ok_or("--val required")?,
                 out: f("--out").ok_or("--out required")?,
@@ -303,7 +303,11 @@ fn run_train_inner(args: &[String]) -> Result<(), String> {
                 } else {
                     None
                 },
-            });
+            };
+            if let Some(arch) = f("--arch") {
+                return crate::gpu_tnn5::run(crate::tnn5_train::Tnn5Arch::parse(&arch)?, cfg);
+            }
+            return crate::gpu::run(cfg);
         }
         #[cfg(not(feature = "gpu"))]
         return Err("this ti was built without --features cuda".into());

@@ -1,0 +1,201 @@
+use std::{
+    ffi::{CStr, c_char, c_int, c_uint, c_void},
+    fmt,
+};
+
+use crate::runtime::Dialect;
+
+/// Kernel grid or block dimensions
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub struct Dim3 {
+    pub x: u32,
+    pub y: u32,
+    pub z: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct GemmConfig {
+    pub row_mjr_a: bool,
+    pub row_mjr_b: bool,
+    pub m: c_int,
+    pub n: c_int,
+    pub k: c_int,
+    pub alpha: f32,
+    pub beta: f32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeviceProps {
+    pub(super) name: String,
+    pub(super) warp_size: Option<u8>,
+    pub(super) stream_mem_alloc: bool,
+    pub(super) vec_atomics: bool,
+    pub(super) arch: Option<String>,
+    pub(super) dialect: Dialect,
+    pub(super) is_rocm: bool,
+}
+
+impl DeviceProps {
+    /// Props for codegen tests, so that kernel generation can be exercised for
+    /// every dialect without the corresponding device (or feature) being present.
+    #[cfg(test)]
+    pub(crate) fn testing(dialect: Dialect, warp_size: Option<u8>, is_rocm: bool) -> Self {
+        Self {
+            name: "testing".into(),
+            warp_size,
+            stream_mem_alloc: false,
+            vec_atomics: false,
+            arch: None,
+            dialect,
+            is_rocm,
+        }
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn warp_size(&self) -> Option<u8> {
+        self.warp_size
+    }
+
+    pub fn stream_mem_alloc(&self) -> bool {
+        self.stream_mem_alloc
+    }
+
+    pub fn vec_atomics(&self) -> bool {
+        self.vec_atomics
+    }
+
+    pub fn arch(&self) -> Option<&str> {
+        self.arch.as_deref()
+    }
+
+    pub fn dialect(&self) -> Dialect {
+        self.dialect
+    }
+
+    pub fn is_rocm(&self) -> bool {
+        self.is_rocm
+    }
+}
+
+/// This is a private trait, so nobody outside the crate can access these methods
+/// and instead must go through the `Device` and `Stream` structs
+#[allow(clippy::missing_safety_doc)]
+pub trait GpuBindings: 'static {
+    type Err: fmt::Debug + Eq + From<String>;
+    type Dev: Copy;
+    type Ptr: Copy + Default + Eq + Ord;
+    type Ctx: Copy;
+    type Stream: Copy;
+    type BlasHandle: Copy;
+    type Kernel: Copy;
+    type Module: Copy;
+
+    unsafe fn driver_init() -> Result<(), Self::Err>;
+
+    unsafe fn device_get(ordinal: c_int) -> Result<Self::Dev, Self::Err>;
+
+    unsafe fn device_props(device: Self::Dev) -> Result<DeviceProps, Self::Err>;
+
+    unsafe fn context_create(device: Self::Dev) -> Result<Self::Ctx, Self::Err>;
+
+    unsafe fn context_destroy(device: Self::Dev) -> Result<(), Self::Err>;
+
+    unsafe fn context_set(ctx: Self::Ctx) -> Result<(), Self::Err>;
+
+    unsafe fn context_sync() -> Result<(), Self::Err>;
+
+    unsafe fn context_malloc(bytes: usize) -> Result<Self::Ptr, Self::Err>;
+
+    unsafe fn context_free(dev_ptr: Self::Ptr) -> Result<(), Self::Err>;
+
+    unsafe fn context_memset(dev_ptr: Self::Ptr, bytes: usize, value: u8) -> Result<(), Self::Err>;
+
+    unsafe fn context_memcpy_d2h(dst: *mut c_void, src: Self::Ptr, bytes: usize) -> Result<(), Self::Err>;
+
+    unsafe fn context_memcpy_h2d(dst: Self::Ptr, src: *const c_void, bytes: usize) -> Result<(), Self::Err>;
+
+    unsafe fn host_malloc(bytes: usize) -> Result<*mut c_void, Self::Err>;
+
+    unsafe fn host_free(ptr: *mut c_void, bytes: usize) -> Result<(), Self::Err>;
+
+    unsafe fn stream_create() -> Result<Self::Stream, Self::Err>;
+
+    unsafe fn stream_destroy(stream: Self::Stream) -> Result<(), Self::Err>;
+
+    unsafe fn stream_sync(stream: Self::Stream) -> Result<(), Self::Err>;
+
+    unsafe fn stream_malloc(stream: Self::Stream, bytes: usize) -> Result<Self::Ptr, Self::Err>;
+
+    unsafe fn stream_free(stream: Self::Stream, dev_ptr: Self::Ptr) -> Result<(), Self::Err>;
+
+    unsafe fn stream_memset(stream: Self::Stream, dev_ptr: Self::Ptr, bytes: usize, value: u8)
+    -> Result<(), Self::Err>;
+
+    unsafe fn stream_memcpy_d2h(
+        stream: Self::Stream,
+        dst: *mut c_void,
+        src: Self::Ptr,
+        bytes: usize,
+    ) -> Result<(), Self::Err>;
+
+    unsafe fn stream_memcpy_h2d(
+        stream: Self::Stream,
+        dst: Self::Ptr,
+        src: *const c_void,
+        bytes: usize,
+    ) -> Result<(), Self::Err>;
+
+    unsafe fn kernel_load(func: Self::Kernel) -> Result<(), Self::Err>;
+
+    unsafe fn kernel_destroy(kernel: Self::Kernel) -> Result<(), Self::Err>;
+
+    unsafe fn kernel_launch(
+        func: Self::Kernel,
+        stream: Self::Stream,
+        grid_dim: Dim3,
+        block_dim: Dim3,
+        args: &mut [*mut c_void],
+        smem: c_uint,
+    ) -> Result<(), Self::Err>;
+
+    unsafe fn module_create(code: *const c_void) -> Result<Self::Module, Self::Err>;
+
+    unsafe fn module_destroy(module: Self::Module) -> Result<(), Self::Err>;
+
+    unsafe fn module_get_kernel(module: Self::Module, kernel_name: &CStr) -> Result<Self::Kernel, Self::Err>;
+
+    unsafe fn program_compile(
+        source_code: &CStr,
+        num_options: c_int,
+        options: *const *const c_char,
+    ) -> Result<Vec<c_char>, Self::Err>;
+
+    unsafe fn blas_create() -> Result<Self::BlasHandle, Self::Err>;
+
+    unsafe fn blas_destroy(handle: Self::BlasHandle) -> Result<(), Self::Err>;
+
+    unsafe fn blas_set_stream(handle: Self::BlasHandle, stream: Self::Stream) -> Result<(), Self::Err>;
+
+    unsafe fn blas_gemm(
+        handle: Self::BlasHandle,
+        config: GemmConfig,
+        a: Self::Ptr,
+        b: Self::Ptr,
+        c: Self::Ptr,
+    ) -> Result<(), Self::Err>;
+
+    unsafe fn blas_gemm_batched(
+        handle: Self::BlasHandle,
+        batch_size: c_int,
+        config: GemmConfig,
+        a: Self::Ptr,
+        b: Self::Ptr,
+        c: Self::Ptr,
+    ) -> Result<(), Self::Err>;
+}
+
+const _C_INT_IS_I32: () = assert!(std::mem::size_of::<i32>() == std::mem::size_of::<c_int>());
+const _C_UINT_IS_U32: () = assert!(std::mem::size_of::<u32>() == std::mem::size_of::<c_uint>());

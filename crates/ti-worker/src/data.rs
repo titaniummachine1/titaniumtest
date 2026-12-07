@@ -390,6 +390,7 @@ pub fn run_data(args: &[String]) -> ExitCode {
         Some("queue-relabel") => crate::gamedata::run_queue_relabel(args),
         Some("slice-policy") => crate::slicepol::run_slice_policy(args),
         Some("split-targets") => crate::gamedata::run_split_targets(args),
+        Some("compact-d4") => crate::gamedata::run_compact_d4(args),
         Some("kata-book") => run_kata_book(args),
         Some("extract-proven") => run_extract_proven(args),
         _ => {

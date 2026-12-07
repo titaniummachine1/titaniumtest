@@ -23,7 +23,10 @@ mod gpumuon;
 #[cfg(feature = "gpu")]
 mod gpusf;
 #[cfg(feature = "gpu")]
+mod gpu_tnn5;
+#[cfg(feature = "gpu")]
 mod gpu_tsn4;
+mod tnn5_train;
 mod tsn4;
 mod trainer;
 mod targets;
@@ -794,6 +797,7 @@ fn run_train_subcmd(args: &[String]) -> ExitCode {
         Some("shrink") => return shrink::run_shrink(&args[1..]),
         Some("rank") => return shrink::run_rank(&args[1..]),
         Some("upscale") => return shrink::run_upscale(&args[1..]),
+        Some("upscale-t5b") => return tnn5_train::run_upscale_t5b(&args[1..]),
         Some("split") => return shrink::run_split(&args[1..]),
         Some("remap") => return shrink::run_remap(&args[1..]),
         Some("smallnet") => return smallnet::run_smallnet(&args[1..]),
@@ -803,7 +807,13 @@ fn run_train_subcmd(args: &[String]) -> ExitCode {
         #[cfg(feature = "gpu")]
         Some("gpu-parity") => {
             let a = &args[1..];
-            let r = gpu::parity(&flag_str(a, "--init").unwrap_or_else(|| "bundled".into()), &flag_str(a, "--tdat").unwrap_or_default(), flag_u64(a, "--n").unwrap_or(512) as usize);
+            let td = flag_str(a, "--tdat").unwrap_or_default();
+            let n = flag_u64(a, "--n").unwrap_or(512) as usize;
+            let r = if let Some(arch) = flag_str(a, "--arch") {
+                gpu_tnn5::parity(&arch, &td, n)
+            } else {
+                gpu::parity(&flag_str(a, "--init").unwrap_or_else(|| "bundled".into()), &td, n)
+            };
             return match r {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {

@@ -4794,3 +4794,270 @@ pub fn run_split_targets(args: &[String]) -> ExitCode {
         }
     }
 }
+
+fn compact_tier_rank(src: u8) -> u8 {
+    match src {
+        0 => 0,
+        1 => 1,
+        2 => 2,
+        200 => 3,
+        7 => 4,  // adaptive STC (Arm C / Arm D)
+        5 => 6,  // LTC (>= 100k)
+        6 => 7,  // proof
+        _ => 5,
+    }
+}
+
+/// Pool a D4-equivalence group sharing `(cm, co)` into one canonical (`stm = 0`) record (`LAWS D21`).
+fn pool_d4_group(cm: u64, co: u64, group: &[Rec], conflicts: &mut u64) -> Rec {
+    let mut w_tot = 0f64;
+    let mut wo_tot = 0f64;
+    let mut wp3_tot = 0f64;
+    let mut wp3_w = 0f64;
+
+    let mut best_cp_rec = &group[0];
+    let mut best_cp_key = (0u8, false, false);
+    let mut best_cp5k = 0.0f32;
+    let mut best_cp5k_rank = 0u8;
+
+    let mut best_proof: Option<&Rec> = None;
+    let mut best_proof_key = (false, 0u8, i32::MIN);
+    let mut seen_win_proof = false;
+    let mut seen_loss_proof = false;
+
+    for r in group {
+        let w = if r.wsum.is_finite() && r.wsum > 0.0 { r.wsum as f64 } else { 1.0 };
+        w_tot += w;
+        let out = if r.outcome.is_finite() { r.outcome.clamp(0.0, 1.0) as f64 } else { 0.5 };
+        wo_tot += w * out;
+        if r.p3.is_finite() && r.p3 > 0.0 {
+            wp3_tot += w * (r.p3.clamp(0.0, 1.0) as f64);
+            wp3_w += w;
+        }
+        let tr = compact_tier_rank(r.relabel_src);
+        let valid_cp = r.cp.is_finite() && r.cp.abs() < 28_000.0;
+        let ck = (tr, valid_cp, r.cp != 0.0);
+        if ck > best_cp_key {
+            best_cp_key = ck;
+            best_cp_rec = r;
+        }
+        if r.cp5k.is_finite() && r.cp5k != 0.0 && (tr > best_cp5k_rank || best_cp5k == 0.0) {
+            best_cp5k_rank = tr;
+            best_cp5k = r.cp5k;
+        }
+        if r.proof_kind != 0 || r.cp.abs() >= 98_000.0 {
+            if r.cp > 0.0 {
+                seen_win_proof = true;
+            } else if r.cp < 0.0 {
+                seen_loss_proof = true;
+            }
+            let pk = (r.proof_kind != 0, tr, r.cp.abs() as i32);
+            if pk > best_proof_key {
+                best_proof_key = pk;
+                best_proof = Some(r);
+            }
+        }
+    }
+    if seen_win_proof && seen_loss_proof {
+        *conflicts += 1;
+    }
+    let wsum = (w_tot as f32).max(1.0);
+    let p3 = if wp3_w > 0.0 { (wp3_tot / wp3_w) as f32 } else { group[0].p3 };
+    if let Some(pr) = best_proof {
+        let out = if let Some(pv) = proof_value(pr) {
+            pv
+        } else if pr.cp > 0.0 {
+            1.0
+        } else if pr.cp < 0.0 {
+            0.0
+        } else {
+            0.5
+        };
+        return Rec {
+            occ0: cm,
+            occ1: co,
+            outcome: out,
+            cp: pr.cp,
+            wsum,
+            p3,
+            cp5k: if best_cp5k != 0.0 { best_cp5k } else { pr.cp5k },
+            zx: pr.zx,
+            stm: 0,
+            teacher_kind: pr.teacher_kind,
+            proof_kind: pr.proof_kind,
+            relabel_src: pr.relabel_src,
+            ti_clash: pr.ti_clash,
+        };
+    }
+    let outcome = (wo_tot / w_tot.max(1e-6)).clamp(0.0, 1.0) as f32;
+    Rec {
+        occ0: cm,
+        occ1: co,
+        outcome,
+        cp: best_cp_rec.cp,
+        wsum,
+        p3,
+        cp5k: if best_cp5k != 0.0 { best_cp5k } else { best_cp_rec.cp5k },
+        zx: best_cp_rec.zx,
+        stm: 0,
+        teacher_kind: best_cp_rec.teacher_kind,
+        proof_kind: 0,
+        relabel_src: best_cp_rec.relabel_src,
+        ti_clash: best_cp_rec.ti_clash,
+    }
+}
+
+/// D1754 / LAWS D21: `ti data compact-d4` — stream-compact D4 duplicates across the training head,
+/// pooling `wsum`, empirical Bayesian `outcome`, deepest `cp` (`LTC > adaptive > earlier`), best `cp5k`, and
+/// preserving proven rows + untouched `--preserve-tail N` validation rows. Uses 16 disk radix shards (~300 MB RAM).
+pub fn run_compact_d4(args: &[String]) -> ExitCode {
+    let f = crate::flag_str;
+    let (Some(tdat_in), Some(out_in), Some(tail)) = (
+        f(args, "--tdat"),
+        f(args, "--out"),
+        crate::flag_u64(args, "--preserve-tail"),
+    ) else {
+        eprintln!("usage: ti data compact-d4 --tdat IN.tdat --out OUT.tdat --preserve-tail N");
+        return ExitCode::FAILURE;
+    };
+    let to_tdat = |s: &str| if s.ends_with(".tdat") { s.to_string() } else { format!("{s}.tdat") };
+    let in_path = to_tdat(&tdat_in);
+    let out_path = to_tdat(&out_in);
+    let out_stem = out_path.trim_end_matches(".tdat").to_string();
+
+    let work = || -> Result<(String, usize), String> {
+        if std::path::Path::new(&in_path) == std::path::Path::new(&out_path) {
+            return Err("--out must differ from --tdat (LAWS A10)".into());
+        }
+        if std::path::Path::new(&out_path).exists() {
+            return Err(format!("{out_path} already exists; refusing to overwrite"));
+        }
+        let bytes = fs::metadata(&in_path).map_err(|e| format!("{in_path}: {e}"))?.len();
+        if bytes % REC as u64 != 0 {
+            return Err(format!("{in_path}: size {bytes} is not a multiple of {REC}"));
+        }
+        let total = bytes / REC as u64;
+        if tail >= total {
+            return Err(format!("--preserve-tail {tail} must be < {total}"));
+        }
+        let head = total - tail;
+        let t0 = std::time::Instant::now();
+        let parent = std::path::Path::new(&out_path)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        let tmp_dir = parent.join(format!(".compact_d4_tmp_{}", std::process::id()));
+        fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+
+        const SHARDS: usize = 16;
+        const SHARD_REC: usize = 16 + REC;
+        let shard_paths: Vec<std::path::PathBuf> = (0..SHARDS).map(|s| tmp_dir.join(format!("s{s:02}.bin"))).collect();
+        let mut rd = BufReader::with_capacity(1 << 22, File::open(&in_path).map_err(|e| format!("{in_path}: {e}"))?);
+        {
+            let mut sw: Vec<BufWriter<File>> = Vec::with_capacity(SHARDS);
+            for p in &shard_paths {
+                sw.push(BufWriter::with_capacity(1 << 19, File::create(p).map_err(|e| format!("{}: {e}", p.display()))?));
+            }
+            let mut buf = vec![0u8; REC * 65536];
+            let mut left = head;
+            while left > 0 {
+                let n = (left as usize).min(65536);
+                rd.read_exact(&mut buf[..n * REC]).map_err(|e| e.to_string())?;
+                for c in buf[..n * REC].chunks_exact(REC) {
+                    let occ0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
+                    let occ1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
+                    let stm = c[40];
+                    let (cm, co) = d4_canon_me_opp(occ0, occ1, stm);
+                    let s = (crate::dag::splitmix(cm ^ co.rotate_left(17)) as usize) & (SHARDS - 1);
+                    sw[s].write_all(&cm.to_le_bytes()).map_err(|e| e.to_string())?;
+                    sw[s].write_all(&co.to_le_bytes()).map_err(|e| e.to_string())?;
+                    sw[s].write_all(c).map_err(|e| e.to_string())?;
+                }
+                left -= n as u64;
+            }
+            for w in &mut sw {
+                w.flush().map_err(|e| e.to_string())?;
+            }
+        }
+
+        let out_tmp = format!("{out_path}.tmp");
+        let mut out_w = BufWriter::with_capacity(1 << 22, File::create(&out_tmp).map_err(|e| format!("{out_tmp}: {e}"))?);
+        let (mut head_unique, mut proven_out, mut conflicts) = (0u64, 0u64, 0u64);
+        #[derive(Clone)]
+        struct Entry {
+            cm: u64,
+            co: u64,
+            rec: Rec,
+        }
+        for sp in &shard_paths {
+            let slen = fs::metadata(sp).map_err(|e| e.to_string())?.len() as usize;
+            let count = slen / SHARD_REC;
+            let mut items: Vec<Entry> = Vec::with_capacity(count);
+            {
+                let mut f = BufReader::with_capacity(1 << 20, File::open(sp).map_err(|e| e.to_string())?);
+                let mut raw = vec![0u8; slen];
+                f.read_exact(&mut raw).map_err(|e| e.to_string())?;
+                for ch in raw.chunks_exact(SHARD_REC) {
+                    let cm = u64::from_le_bytes(ch[0..8].try_into().unwrap());
+                    let co = u64::from_le_bytes(ch[8..16].try_into().unwrap());
+                    items.push(Entry { cm, co, rec: Rec::from_bytes(&ch[16..SHARD_REC]) });
+                }
+            }
+            let _ = fs::remove_file(sp);
+            items.sort_by_key(|x| (x.cm, x.co));
+            let mut i = 0usize;
+            let mut grp: Vec<Rec> = Vec::with_capacity(8);
+            while i < items.len() {
+                let (cm, co) = (items[i].cm, items[i].co);
+                let mut j = i + 1;
+                while j < items.len() && items[j].cm == cm && items[j].co == co {
+                    j += 1;
+                }
+                grp.clear();
+                for x in &items[i..j] {
+                    grp.push(x.rec);
+                }
+                let pooled = pool_d4_group(cm, co, &grp, &mut conflicts);
+                if pooled.proof_kind != 0 || pooled.cp.abs() >= 98_000.0 {
+                    proven_out += 1;
+                }
+                out_w.write_all(&pooled.to_bytes()).map_err(|e| e.to_string())?;
+                head_unique += 1;
+                i = j;
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp_dir);
+
+        let copied = std::io::copy(&mut (&mut rd).take(tail * REC as u64), &mut out_w).map_err(|e| e.to_string())?;
+        if copied != tail * REC as u64 {
+            return Err(format!("tail short read: {copied} != {}", tail * REC as u64));
+        }
+        out_w.flush().map_err(|e| e.to_string())?;
+        drop(out_w);
+        fs::rename(&out_tmp, &out_path).map_err(|e| format!("rename -> {out_path}: {e}"))?;
+        let out_total = (head_unique + tail) as usize;
+        let (fnv, _) = fnv_file(&out_path)?;
+        let msg = format!(
+            "data compact-d4: {in_path} -> {out_path} [fnv {fnv:016X}] in {:.1}s: head {head} -> {head_unique} D4 classes ({:.1}% deduped), proven {proven_out}, proof_conflicts {conflicts}, tail {tail} unchanged -> {out_total} total rows",
+            t0.elapsed().as_secs_f64(),
+            100.0 * (head.saturating_sub(head_unique)) as f64 / head.max(1) as f64,
+        );
+        Ok((msg, out_total))
+    };
+
+    match work() {
+        Ok((s, total)) => {
+            let desc = format!("{in_path} D4-compacted with pooled wsum/outcome/strongest cp (tail {tail} unchanged); ti data compact-d4 (LAWS D21)");
+            if let Err(e) = crate::data::write_tdat_manifest(&out_stem, &desc, total) {
+                eprintln!("data compact-d4: manifest: {e}");
+            }
+            println!("{s}");
+            ExitCode::SUCCESS
+        }
+        Err(e) => {
+            eprintln!("data compact-d4: {e}");
+            ExitCode::FAILURE
+        }
+    }
+}

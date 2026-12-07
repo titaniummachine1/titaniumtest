@@ -1,0 +1,11 @@
+[package]
+name = "bullet-compiler"
+version = "0.1.0"
+authors = ["Jamie Whiting"]
+license = "MIT"
+rust-version = "1.87"
+edition = "2024"
+description = "Create and optimise tensor DAGs"
+
+[dependencies]
+half = "2"

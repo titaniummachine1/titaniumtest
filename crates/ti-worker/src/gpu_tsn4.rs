@@ -45,11 +45,13 @@ use std::sync::{Arc, Mutex};
 #[cfg(feature = "gpu")]
 use titanium::board::FULL;
 #[cfg(feature = "gpu")]
+use bullet_compiler::tensor::TValue;
+#[cfg(feature = "gpu")]
 use crate::gpu::{lr_at, GpuCfg, TdatReader};
 #[cfg(feature = "gpu")]
 use crate::tsn4::{TAU_HI, TAU_LO, TAU_MID, TSN_D4_NROWS};
 #[cfg(feature = "gpu")]
-use crate::{gpusf, gpumuon, prov, trainer};
+use crate::trainer;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tsn4Arch {
@@ -353,7 +355,7 @@ fn extract(w: &ModelWeights, width: usize) -> crate::tsn4::Tsn4Net {
         ob_hi[bki] = db[3 * bki + 2];
     }
     let sk = unpack_sk3_col_major(&get_w(w, "skw"));
-    crate::tsn4::Tsn4Net::from_parts(width, ft, fb, zo_mid, zo_lo, zo_hi, ob_mid, ob_lo, ob_hi, sk[0], sk[1], sk[2])
+    crate::tsn4::from_parts(width, ft, fb, zo_mid, zo_lo, zo_hi, ob_mid, ob_lo, ob_hi, sk[0], sk[1], sk[2])
 }
 
 #[cfg(feature = "gpu")]
@@ -496,7 +498,7 @@ fn train_with<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
         track_grad_norms: false,
     };
     let ram = if c.ram { Some(std::sync::Arc::new(trainer::Tdat::open_ram(&c.data)?)) } else { None };
-    let loader = ReadMapLoader::new(TdatReader { path: c.data.clone(), seed: c.seed, ram, d4_all: c.d4_all }, mapper, c.threads.min(255) as u8);
+    let loader = ReadMapLoader::new(TdatReader::new(c.data.clone(), c.seed, ram, c.d4_all), mapper, c.threads.min(255) as u8);
     let (out, _threads) = (c.out.clone(), c.threads);
     let keep_all = c.keep_all;
     let (val_stem, val_rows) = (c.val.clone(), c.val_rows);
@@ -514,12 +516,10 @@ fn train_with<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
         let cpu = o.cpu_weights().expect("sync weights");
         // LAWS D5: validate, checkpoint and export on the Schedule-Free averaged
         // iterate x, never on the gradient point (mirrors BigNet train_with).
-        let eval_w = match &sf_reg {
-            Some(r) => crate::gpusf::averaged_weights(r, &cpu).expect("sfadamw averaged weights"),
-            None => cpu,
+        let net = match &sf_reg {
+            Some(r) => extract(&crate::gpusf::averaged_weights(r, &cpu).expect("sfadamw averaged weights"), width),
+            None => extract(&cpu, width),
         };
-        let net = extract(&eval_w, width);
-        drop(eval_w);
         drop(cpu);
         // Refresh the detached v_mid snapshot from current weights (staleness <= 1 superbatch).
         // Targeted WD on delta_W_b (no per-tensor decay in bullet): applied by the Step-1

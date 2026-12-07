@@ -35,6 +35,12 @@ pub struct TdatReader {
     d4_all: bool,
 }
 
+impl TdatReader {
+    pub fn new(path: String, seed: u64, ram: Option<std::sync::Arc<Tdat>>, d4_all: bool) -> Self {
+        Self { path, seed, ram, d4_all }
+    }
+}
+
 impl DataReader<Rec> for TdatReader {
     fn read_chunks<F: FnMut(&[Rec]) -> bool>(&self, skip_count: usize, mut f: F) {
         let mut t = match &self.ram {
@@ -243,7 +249,7 @@ fn extract(w: &ModelWeights, base: &TrainableNet) -> TrainableNet {
     n
 }
 
-fn lr_at(step: usize, total: usize, lr: f32, lr_min: f32, warmup: usize) -> f32 {
+pub(crate) fn lr_at(step: usize, total: usize, lr: f32, lr_min: f32, warmup: usize) -> f32 {
     if step < warmup {
         return lr * (step + 1) as f32 / warmup as f32;
     }
