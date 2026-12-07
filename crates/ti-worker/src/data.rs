@@ -390,8 +390,9 @@ pub fn run_data(args: &[String]) -> ExitCode {
         Some("queue-relabel") => crate::gamedata::run_queue_relabel(args),
         Some("slice-policy") => crate::slicepol::run_slice_policy(args),
         Some("split-targets") => crate::gamedata::run_split_targets(args),
+        Some("kata-book") => run_kata_book(args),
         _ => {
-            eprintln!("usage: ti data <pack|sample|mix|stats|check-targets|check-leak|chains|lambda|chain-audit|pack-games|games-stat|games-tdat|ltc-merge|bestmove|slice-policy> ...");
+            eprintln!("usage: ti data <pack|sample|mix|stats|kata-book|check-targets|check-leak|chains|lambda|chain-audit|pack-games|games-stat|games-tdat|ltc-merge|bestmove|slice-policy> ...");
             ExitCode::FAILURE
         }
     }
@@ -706,6 +707,168 @@ pub fn run_mix(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+#[inline]
+fn unpack_kata_plane(row: &[u8], c: usize) -> u64 {
+    let mut x = 0u64;
+    for i in 0..49 {
+        if (row[c * 7 + i / 8] >> (7 - i % 8)) & 1 == 1 {
+            x |= 1u64 << i;
+        }
+    }
+    x
+}
+
+fn format_kata_book_line(own: u64, opp: u64, blk: u64, sel: u64, min_emp: u32, max_emp: u32) -> Option<(u64, u32, String)> {
+    const CORNERS: [usize; 8] = [0, 1, 7, 8, 40, 41, 47, 48];
+    if blk != 0 || sel != 0 || own == 0 || opp == 0 || (own & opp) != 0 {
+        return None;
+    }
+    let b = titanium::Board::from_occ(own, opp, 0, 0);
+    if b.bz_over() {
+        return None;
+    }
+    let empties = b.empty().count_ones();
+    if !(min_emp..=max_emp).contains(&empties) {
+        return None;
+    }
+    let occ = own | opp;
+    let stones = occ.count_ones();
+    if stones <= 16 && CORNERS.iter().all(|&sq| (occ >> sq) & 1 == 0) {
+        return None;
+    }
+    let dk = crate::gamedata::d4_key(own, opp, 0);
+    Some((dk, empties, b.to_string()))
+}
+
+/// `ti data kata-book --dir <kata_raw> --out <out.book> [--min-empties 18] [--max-empties 44] [--limit 250000] [--seed 20261207] [--force]`
+pub fn run_kata_book(args: &[String]) -> ExitCode {
+    use std::collections::HashSet;
+    let Some(dir) = crate::flag_str(args, "--dir") else {
+        eprintln!("usage: ti data kata-book --dir <kata_raw> --out <out.book> [--min-empties 18] [--max-empties 44] [--limit 250000] [--seed 20261207] [--force]");
+        return ExitCode::FAILURE;
+    };
+    let Some(out_path) = crate::flag_str(args, "--out") else {
+        eprintln!("usage: ti data kata-book --dir <kata_raw> --out <out.book>");
+        return ExitCode::FAILURE;
+    };
+    let force = crate::has_flag(args, "--force");
+    if !force && std::path::Path::new(&out_path).exists() {
+        eprintln!("data kata-book: {out_path} exists (pass --force)");
+        return ExitCode::FAILURE;
+    }
+    let min_emp = crate::flag_u64(args, "--min-empties").unwrap_or(18) as u32;
+    let max_emp = crate::flag_u64(args, "--max-empties").unwrap_or(44) as u32;
+    let limit = crate::flag_u64(args, "--limit").unwrap_or(250_000) as usize;
+    let seed = crate::flag_u64(args, "--seed").unwrap_or(20261207) | 1;
+
+    let mut files = Vec::new();
+    crate::policy::npz_files(std::path::Path::new(&dir), &mut files);
+    files.sort();
+    if files.is_empty() {
+        eprintln!("data kata-book: no .npz files found under {dir}");
+        return ExitCode::FAILURE;
+    }
+    let mut rng = seed;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+    for i in (1..files.len()).rev() {
+        let j = (next_u64() % (i as u64 + 1)) as usize;
+        files.swap(i, j);
+    }
+
+    let t0 = std::time::Instant::now();
+    let per_file_cap = (limit.saturating_mul(2) / files.len()).max(64);
+    let mut seen_d4: HashSet<u64> = HashSet::with_capacity(limit.min(2_000_000));
+    let mut lines: Vec<String> = Vec::with_capacity(limit);
+    let mut emp_hist = [0u64; 50];
+    let (mut scanned_files, mut scanned_rows, mut skipped_npz) = (0usize, 0u64, 0usize);
+    let mut bb = Vec::new();
+    let mut pass_cap = per_file_cap;
+
+    'outer: for pass in 0..2 {
+        for p in &files {
+            if lines.len() >= limit {
+                break 'outer;
+            }
+            let ps = p.to_string_lossy();
+            let Ok(z) = Npz::open(&ps) else { skipped_npz += 1; continue };
+            let Ok(mut cb) = z.col("binaryInputNCHWPacked") else { skipped_npz += 1; continue };
+            if cb.width * cb.elem != 154 || cb.read(cb.rows, &mut bb).is_err() {
+                skipped_npz += 1;
+                continue;
+            }
+            if pass == 0 {
+                scanned_files += 1;
+            }
+            let n = cb.rows;
+            let stride = if pass == 0 && n > pass_cap { n / pass_cap } else { 1 }.max(1);
+            let off = ((next_u64() as usize) % stride).min(n.saturating_sub(1));
+            let mut r = off;
+            let mut took = 0usize;
+            while r < n && lines.len() < limit && (pass == 1 || took < pass_cap) {
+                scanned_rows += 1;
+                let row = &bb[r * 154..(r + 1) * 154];
+                let own = unpack_kata_plane(row, 1);
+                let opp = unpack_kata_plane(row, 2);
+                let blk = unpack_kata_plane(row, 3);
+                let sel = unpack_kata_plane(row, 4);
+                if let Some((dk, emp, line)) = format_kata_book_line(own, opp, blk, sel, min_emp, max_emp) {
+                    if seen_d4.insert(dk) {
+                        lines.push(line);
+                        emp_hist[(emp as usize).min(49)] += 1;
+                        took += 1;
+                    }
+                }
+                r += stride;
+            }
+        }
+        pass_cap = usize::MAX;
+    }
+
+    if lines.is_empty() {
+        eprintln!("data kata-book: 0 valid boards extracted from {scanned_files} npz files");
+        return ExitCode::FAILURE;
+    }
+    let body = format!("{}\n", lines.join("\n"));
+    if let Err(e) = crate::book::check(&body) {
+        eprintln!("data kata-book: generated book failed book::check: {e}");
+        return ExitCode::FAILURE;
+    }
+    if let Some(parent) = std::path::Path::new(&out_path).parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    let tmp = format!("{out_path}.tmp");
+    if let Err(e) = std::fs::write(&tmp, body.as_bytes()) {
+        eprintln!("data kata-book: write {tmp}: {e}");
+        return ExitCode::FAILURE;
+    }
+    if std::path::Path::new(&out_path).exists() {
+        let _ = std::fs::remove_file(&out_path);
+    }
+    if let Err(e) = std::fs::rename(&tmp, &out_path) {
+        eprintln!("data kata-book: rename {tmp} -> {out_path}: {e}");
+        return ExitCode::FAILURE;
+    }
+    let b1 = emp_hist[18..=29].iter().sum::<u64>();
+    let b2 = emp_hist[30..=39].iter().sum::<u64>();
+    let b3 = emp_hist[40..=49].iter().sum::<u64>();
+    println!(
+        "data kata-book: {} unique D4 boards -> {out_path} ({} files scanned, {} npz skipped, {} rows checked, empties 18-29={b1} 30-39={b2} 40+={b3}) in {:.1}s",
+        lines.len(),
+        scanned_files,
+        skipped_npz,
+        scanned_rows,
+        t0.elapsed().as_secs_f64()
+    );
+    ExitCode::SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -797,6 +960,27 @@ mod tests {
         assert_eq!(std::fs::metadata(format!("{stem_m}.tdat")).unwrap().len(), (4 * REC) as u64);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kata_book_unpack_and_filter_respects_rules() {
+        let mut row = [0u8; 154];
+        // Plane 1 (own) bit 0 and bit 48; Plane 2 (opp) bit 6 and bit 42 -> standard startpos
+        row[1 * 7 + 0] = 1 << 7; // sq 0
+        row[1 * 7 + 6] = 1 << 7; // sq 48
+        row[2 * 7 + 0] = 1 << 1; // sq 6
+        row[2 * 7 + 5] = 1 << 5; // sq 42 (5*8+2 -> 7-2 = 5)
+        let own = unpack_kata_plane(&row, 1);
+        let opp = unpack_kata_plane(&row, 2);
+        let st = titanium::Board::start();
+        assert_eq!(own, st.occ[0]);
+        assert_eq!(opp, st.occ[1]);
+        // Blocked / stage-1 selection rejected; normal range 18..45 accepted + book::check passes.
+        assert!(format_kata_book_line(own, opp, 1, 0, 18, 45).is_none());
+        assert!(format_kata_book_line(own, opp, 0, 1, 18, 45).is_none());
+        let (_, emp, line) = format_kata_book_line(own, opp, 0, 0, 18, 45).expect("startpos valid at emp 45");
+        assert_eq!(emp, 45);
+        assert!(crate::book::check(&format!("{line}\n")).is_ok());
     }
 }
 
