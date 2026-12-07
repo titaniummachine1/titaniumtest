@@ -30,11 +30,11 @@ PATCH = (
 )
 CPU = float(os.environ.get("TI_CPU", "4"))  # vCPUs of the container (loader threads); the loader may be the cap, see REVIEW_NOTES N4
 RUSTFLAGS = "-C target-cpu=x86-64-v3 -L /usr/local/cuda/lib64/stubs"
-BUILD = "cd /src/hub && CUDA_PATH=/usr/local/cuda RUSTFLAGS='%s' $HOME/.cargo/bin/cargo build --release --features cuda --bin ti-worker" % RUSTFLAGS
+BUILD = "cd /src/hub && CUDA_PATH=/usr/local/cuda RUSTFLAGS='%s' $HOME/.cargo/bin/cargo build --release -p ti-worker --features cuda --bin ti-worker" % RUSTFLAGS
 # CPU-only build: the CUDA binary links libcuda.so.1 and cannot even start on a CPU
 # container, so game generation uses a second, CUDA-free binary. A separate target
 # dir keeps both builds cached in the image layer.
-BUILD_CPU = "cd /src/hub && CARGO_TARGET_DIR=/src/hub/target-cpu RUSTFLAGS='%s' $HOME/.cargo/bin/cargo build --release --bin ti-worker" % RUSTFLAGS
+BUILD_CPU = "cd /src/hub && CARGO_TARGET_DIR=/src/hub/target-cpu RUSTFLAGS='%s' $HOME/.cargo/bin/cargo build --release -p ti-worker --bin ti-worker" % RUSTFLAGS
 
 
 def _snapshot():
