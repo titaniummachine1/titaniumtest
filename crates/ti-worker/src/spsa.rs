@@ -8,9 +8,9 @@
 //! The engine must be the tunable build (exp/tune): `<exe> tune-list` prints "name default" for every knob and `--tune a=1,b=2`
 //! sets them. Nodes per move alternate through `--nodes 5000,50000` (LAWS D20, user D1635: >= 5000 nodes).
 //!
-//!   ti spsa --exe titanium-cli.exe --net nnue_main.tnn --book book50k_std5k.txt --knobs knobs.txt --out run.log \
-//!           --nodes 5000,50000 --pairs 50 --iters 200 --threads 7 [--book0 60000] [--seed 1] [--resume]
-//!           [--warm-nodes 1000 --warm-iters 100]   (user 2026-11-02: first iterations at shallow, fast games, then the --nodes cycle)
+//!   ti spsa --exe titanium-cli.exe --net nnue_main.tnn --book book2400_eq.txt --knobs knobs.txt --out run.log \
+//!           (--nodes 5000,50000 | --time-ms 10) --pairs 50 --iters 200 --threads 7 [--book-shuffle] [--seed 1] [--resume]
+//!           [--warm-nodes 500 --warm-time-ms 5 --warm-iters 2]   (<= 100 warm games when < 5000 nodes / < 5 ms, LAWS D20)
 //!
 //! D1326 (user): `--fitness stage` moves each knob `name@b` (b = NNUE empties bucket 0..15, `titanium-cli tune-list`) by its
 //! own bucket's paired value lost per move (the `ti insight --by-bucket` number, plus vs minus, scaled by --stage-scale cp
@@ -137,28 +137,61 @@ fn run(args: &[String]) -> Result<(), String> {
     let book = need("--book")?;
     let knob_file = need("--knobs")?;
     let out_path = need("--out")?;
-    let nodes: Vec<u64> = flag(args, "--nodes")
-        .unwrap_or_else(|| "5000,50000".to_string())
-        .split(',')
-        .map(|x| x.trim().parse::<u64>().map_err(|_| format!("bad --nodes entry '{x}'")))
-        .collect::<Result<_, _>>()?;
-    let warm_nodes: Option<u64> = flag(args, "--warm-nodes").and_then(|x| x.parse().ok());
-    let warm_iters: usize = if warm_nodes.is_some() { flag(args, "--warm-iters").and_then(|x| x.parse().ok()).unwrap_or(100) } else { 0 };
+    let time_ms_flag = flag(args, "--time-ms");
+    let nodes_flag = flag(args, "--nodes");
+    let warm_nodes_flag = flag(args, "--warm-nodes");
+    let warm_time_flag = flag(args, "--warm-time-ms");
+    if time_ms_flag.is_some() && (nodes_flag.is_some() || warm_nodes_flag.is_some()) {
+        return Err("cannot combine --time-ms with --nodes or --warm-nodes".into());
+    }
+    if warm_time_flag.is_some() && time_ms_flag.is_none() {
+        return Err("--warm-time-ms requires --time-ms".into());
+    }
+    let use_time = time_ms_flag.is_some();
+    let parse_csv = |s: &str, name: &str| -> Result<Vec<u64>, String> {
+        let v: Vec<u64> = s
+            .split(',')
+            .filter(|x| !x.trim().is_empty())
+            .map(|x| x.trim().parse::<u64>().map_err(|_| format!("bad {name} entry '{x}'")))
+            .collect::<Result<_, _>>()?;
+        if v.is_empty() {
+            return Err(format!("{name} requires at least one entry"));
+        }
+        Ok(v)
+    };
+    let limits: Vec<u64> = if let Some(ref ts) = time_ms_flag {
+        parse_csv(ts, "--time-ms")?
+    } else {
+        parse_csv(nodes_flag.as_deref().unwrap_or("5000,50000"), "--nodes")?
+    };
+    let warm_limit: Option<u64> = if use_time {
+        warm_time_flag.map(|x| x.parse::<u64>().map_err(|_| format!("bad --warm-time-ms '{x}'"))).transpose()?
+    } else {
+        warm_nodes_flag.map(|x| x.parse::<u64>().map_err(|_| format!("bad --warm-nodes '{x}'"))).transpose()?
+    };
     let pairs: usize = flag(args, "--pairs").and_then(|x| x.parse().ok()).unwrap_or(50);
     let iters: usize = flag(args, "--iters").and_then(|x| x.parse().ok()).unwrap_or(200);
-    // D20 (user 2026-12-07): initial warm-up >= 500 nodes/move strictly <= 100 games, then >= 5000 nodes/move
-    // so SPSA cannot overfit its search parameters on shallow budgets.
-    if nodes.iter().any(|&n| n < 5000) {
-        return Err("--nodes entries (after 100 games) must be >= 5000 (LAWS D20)".into());
+    let warm_iters: usize = if warm_limit.is_some() {
+        flag(args, "--warm-iters").and_then(|x| x.parse().ok()).unwrap_or(100)
+    } else {
+        0
+    };
+    // D20 (user 2026-12-07): initial warm-up >= 500 nodes/move (>= 1 ms in time mode) strictly <= 100 games,
+    // then >= 5000 nodes/move (>= 5 ms in time mode) so SPSA cannot overfit its search parameters.
+    let (main_floor, warm_floor, unit) = if use_time { (5u64, 1u64, " ms") } else { (5000u64, 500u64, "") };
+    let main_flag_name = if use_time { "--time-ms" } else { "--nodes" };
+    let warm_flag_name = if use_time { "--warm-time-ms" } else { "--warm-nodes" };
+    if limits.iter().any(|&v| v < main_floor) {
+        return Err(format!("{main_flag_name} entries (after 100 games) must be >= {main_floor}{unit} (LAWS D20)"));
     }
-    if let Some(wn) = warm_nodes {
-        if wn < 500 {
-            return Err("--warm-nodes must be >= 500 (LAWS D20)".into());
+    if let Some(wl) = warm_limit {
+        if wl < warm_floor {
+            return Err(format!("{warm_flag_name} must be >= {warm_floor}{unit} (LAWS D20)"));
         }
         let warm_games = warm_iters.saturating_mul(pairs).saturating_mul(2);
-        if wn < 5000 && warm_games > 100 {
+        if wl < main_floor && warm_games > 100 {
             return Err(format!(
-                "--warm-nodes {wn} (< 5000) exceeds the 100-game warm-up cap ({warm_iters}x{} = {warm_games} games > 100; LAWS D20)",
+                "{warm_flag_name} {wl}{unit} (< {main_floor}{unit}) exceeds the 100-game warm-up cap ({warm_iters}x{} = {warm_games} games > 100; LAWS D20)",
                 pairs * 2
             ));
         }
@@ -250,10 +283,11 @@ fn run(args: &[String]) -> Result<(), String> {
     if k0 == 0 {
         let _ = writeln!(
             log,
-            "# ti spsa | exe {exe} | net {net} | book {book} | knobs {knob_file} ({}) | nodes {:?} | warm {:?} x {warm_iters} | pairs {pairs} | iters {iters} | seed {seed} | fitness {fitness}{} | defaults {}",
+            "# ti spsa | exe {exe} | net {net} | book {book} | knobs {knob_file} ({}) | {} {:?} | warm {:?} x {warm_iters} | pairs {pairs} | iters {iters} | seed {seed} | fitness {fitness}{} | defaults {}",
             knobs.len(),
-            nodes,
-            warm_nodes,
+            if use_time { "time_ms" } else { "nodes" },
+            limits,
+            warm_limit,
             if fitness == "stage" { format!(" (scale {stage_scale} cp/move, weight {stage_w})") } else { String::new() },
             tune_arg(&knobs, &theta)
         );
@@ -269,7 +303,7 @@ fn run(args: &[String]) -> Result<(), String> {
     if k0 == 0 || !Path::new(&tel_path).exists() {
         let _ = fs::write(
             &tel_path,
-            "iter\tnodes\tw\tl\td\tscore\tR\tmir_plus\tmir_minus\trfh_plus\trfh_minus\tbmc_plus\tbmc_minus\tswg_plus\tswg_minus\tvl_plus\tvl_minus\tblnd_plus\tblnd_minus\trefut_plus\trefut_minus\td6_plus\td6_minus\td8_plus\td8_minus\tebf6_plus\tebf6_minus\tebf8_plus\tebf8_minus\tknps_plus\tknps_minus\n",
+            "iter\tbudget\tw\tl\td\tscore\tR\tmir_plus\tmir_minus\trfh_plus\trfh_minus\tbmc_plus\tbmc_minus\tswg_plus\tswg_minus\tvl_plus\tvl_minus\tblnd_plus\tblnd_minus\trefut_plus\trefut_minus\td6_plus\td6_minus\td8_plus\td8_minus\tebf6_plus\tebf6_minus\tebf8_plus\tebf8_minus\tknps_plus\tknps_minus\n",
         );
     }
     for k in k0..iters {
@@ -283,9 +317,14 @@ fn run(args: &[String]) -> Result<(), String> {
         let clamp = |i: usize, v: f64| v.clamp(knobs[i].lo, knobs[i].hi).round();
         let plus: Vec<f64> = (0..knobs.len()).map(|i| clamp(i, theta[i] + ck[i] * delta[i])).collect();
         let minus: Vec<f64> = (0..knobs.len()).map(|i| clamp(i, theta[i] - ck[i] * delta[i])).collect();
-        let nd = match warm_nodes {
+        let budget = match warm_limit {
             Some(w) if k < warm_iters => w,
-            _ => nodes[(k - warm_iters.min(k)) % nodes.len()],
+            _ => limits[(k - warm_iters.min(k)) % limits.len()],
+        };
+        let (limit_flag, budget_col, limit_label) = if use_time {
+            ("--time-ms", format!("{budget}ms"), format!("time_ms={budget}"))
+        } else {
+            ("--nodes", budget.to_string(), format!("nodes={budget}"))
         };
         let cmd = |th: &[f64]| format!("{exe} serve --tune {} --network {net}{}", tune_arg(&knobs, th), engine_args.as_ref().map(|a| format!(" {a}")).unwrap_or_default());
         let games_out = run_dir.join("spsa_games").join(format!("k{k}.log"));
@@ -304,7 +343,7 @@ fn run(args: &[String]) -> Result<(), String> {
             sprt.args(["--book0", &(book0 + k * pairs).to_string()]);
         }
         let o = sprt
-            .args(["--book", &book, "--nodes", &nd.to_string()])
+            .args(["--book", &book, limit_flag, &budget.to_string()])
             .args(["--max-games", &(pairs * 2).to_string(), "--threads", &threads.to_string()])
             .args(["--elo0", "-1000", "--elo1", "1000", "--non-main-ab"])
             .env("TI_STOP_DIR", &run_dir)
@@ -372,7 +411,7 @@ fn run(args: &[String]) -> Result<(), String> {
         if let Ok(mut tf) = fs::OpenOptions::new().create(true).append(true).open(&tel_path) {
             let _ = writeln!(
                 tf,
-                "{k}\t{nd}\t{w}\t{l}\t{d}\t{score:.4}\t{r:+.3}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.1}\t{:.1}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{}\t{}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{}\t{}",
+                "{k}\t{budget_col}\t{w}\t{l}\t{d}\t{score:.4}\t{r:+.3}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.1}\t{:.1}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{}\t{}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{}\t{}",
                 tel.mir_c, tel.mir_b, tel.rfh_c, tel.rfh_b, tel.bmc_c, tel.bmc_b, tel.swg_c, tel.swg_b,
                 tel.vl_c, tel.vl_b, tel.blnd_pct_c, tel.blnd_pct_b, tel.refut_c, tel.refut_b,
                 tel.d6_c, tel.d6_b, tel.d8_c, tel.d8_b, tel.ebf6_c, tel.ebf6_b, tel.ebf8_c, tel.ebf8_b,
@@ -380,7 +419,7 @@ fn run(args: &[String]) -> Result<(), String> {
             );
         }
         let line = format!(
-            "k={k} nodes={nd} w={w} l={l} d={d} score={score:.4} R={r:+.3}{} {tel_line} drift=[{drift_txt}] plus={} theta_next={}",
+            "k={k} {limit_label} w={w} l={l} d={d} score={score:.4} R={r:+.3}{} {tel_line} drift=[{drift_txt}] plus={} theta_next={}",
             if fitness == "stage" { format!(" stage_vl_diff(plus-better,cp/move/pairs):{stage_txt}") } else { String::new() },
             tune_arg(&knobs, &plus),
             tune_arg_float(&knobs, &theta)
@@ -451,9 +490,27 @@ mod tests {
         assert!(err3.contains("100-game warm-up cap"), "expected 100-game cap error, got: {err3}");
 
         // Valid schedule passes node validation (stops later at missing --knobs file):
-        let mut args4 = base;
+        let mut args4 = base.clone();
         args4.extend(["--nodes".into(), "5000".into(), "--warm-nodes".into(), "500".into(), "--warm-iters".into(), "2".into(), "--pairs".into(), "25".into()]);
         let err4 = run(&args4).unwrap_err();
         assert!(!err4.contains("500") && !err4.contains("warm-up cap"), "valid schedule unexpectedly rejected: {err4}");
+
+        // Time-mode validation: >= 5 ms main, >= 1 ms warm <= 100g, no mixing with --nodes
+        let mut args5 = base.clone();
+        args5.extend(["--time-ms".into(), "4".into()]);
+        assert!(run(&args5).unwrap_err().contains("5 ms"));
+
+        let mut args6 = base.clone();
+        args6.extend(["--time-ms".into(), "10".into(), "--warm-time-ms".into(), "2".into(), "--warm-iters".into(), "3".into(), "--pairs".into(), "25".into()]);
+        assert!(run(&args6).unwrap_err().contains("100-game warm-up cap"));
+
+        let mut args7 = base.clone();
+        args7.extend(["--time-ms".into(), "10".into(), "--nodes".into(), "5000".into()]);
+        assert!(run(&args7).unwrap_err().contains("cannot combine"));
+
+        let mut args8 = base;
+        args8.extend(["--time-ms".into(), "10".into(), "--warm-time-ms".into(), "5".into(), "--warm-iters".into(), "2".into(), "--pairs".into(), "25".into()]);
+        let err8 = run(&args8).unwrap_err();
+        assert!(!err8.contains("5 ms") && !err8.contains("warm-up cap") && !err8.contains("cannot combine"), "valid time schedule rejected: {err8}");
     }
 }
