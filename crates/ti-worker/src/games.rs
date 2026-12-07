@@ -800,26 +800,26 @@ fn insight_pv_dictation(games: &[Game], kc: f64, kb: f64) -> String {
     out
 }
 
-/// Per-depth tree efficiency (geoN / EBF) & iterative-deepening search stability from `"it"` telemetry.
-fn insight_iters(games: &[Game]) -> String {
-    use std::collections::{HashMap, HashSet};
-    #[derive(Default, Clone, Copy)]
-    struct SideIt {
-        moves: u32,
-        bmc: u64,
-        pvc: u64,
-        swg: f64,
-        rfh: u64,
-        mir: u64,
-        ttfm_d: f64,
-        ttfm_npct: f64,
-        ttfm_n: u32,
-    }
-    const MAXD: usize = 32;
+#[derive(Default, Clone, Copy)]
+struct SideIt {
+    moves: u32,
+    bmc: u64,
+    pvc: u64,
+    swg: f64,
+    rfh: u64,
+    mir: u64,
+    ttfm_d: f64,
+    ttfm_npct: f64,
+    ttfm_n: u32,
+}
+
+const MAX_IT_DEPTH: usize = 32;
+
+fn collect_iter_telemetry(games: &[Game]) -> ([SideIt; 2], [[(f64, u64); MAX_IT_DEPTH]; 2], usize) {
+    use std::collections::HashMap;
     let mut agg = [SideIt::default(); 2];
-    let mut dlns = [[(0.0f64, 0u64); 2]; MAXD];
+    let mut dlns = [[(0.0f64, 0u64); 2]; MAX_IT_DEPTH];
     let mut pair_counts: HashMap<(u64, u64), u32> = HashMap::new();
-    let mut pairs_with_it: HashSet<(u64, u64)> = HashSet::new();
     for g in games {
         let mut has_it = false;
         for r in &g.moves {
@@ -836,7 +836,7 @@ fn insight_iters(games: &[Game]) -> String {
                     st.mir += 1;
                 }
                 let d = it.depth as usize;
-                if d > 0 && d < MAXD && it.nodes > 0 {
+                if d > 0 && d < MAX_IT_DEPTH && it.nodes > 0 {
                     dlns[d][who].0 += (it.nodes as f64).ln();
                     dlns[d][who].1 += 1;
                 }
@@ -870,12 +870,142 @@ fn insight_iters(games: &[Game]) -> String {
             *pair_counts.entry((g.pair, g.book)).or_default() += 1;
         }
     }
-    for (k, n) in pair_counts {
-        if n == 2 {
-            pairs_with_it.insert(k);
+    let full_pairs = pair_counts.values().filter(|&&n| n == 2).count();
+    let mut dlns_out = [[(0.0f64, 0u64); MAX_IT_DEPTH]; 2];
+    for d in 0..MAX_IT_DEPTH {
+        dlns_out[0][d] = dlns[d][0];
+        dlns_out[1][d] = dlns[d][1];
+    }
+    (agg, dlns_out, full_pairs)
+}
+
+/// Compact search-tree & `analyze` telemetry for each `ti spsa` iteration (`plus` vs `minus`).
+#[derive(Default, Debug, Clone)]
+pub struct SpsaTelemetry {
+    pub mir_c: u64,
+    pub mir_b: u64,
+    pub rfh_c: f64,
+    pub rfh_b: f64,
+    pub bmc_c: f64,
+    pub bmc_b: f64,
+    pub swg_c: f64,
+    pub swg_b: f64,
+    pub ttfm_d_c: f64,
+    pub ttfm_d_b: f64,
+    pub med_depth_c: u32,
+    pub med_depth_b: u32,
+    pub knps_c: u64,
+    pub knps_b: u64,
+    pub vl_c: f64,
+    pub vl_b: f64,
+    pub blnd_pct_c: f64,
+    pub blnd_pct_b: f64,
+    pub refut_c: u64,
+    pub refut_b: u64,
+    pub d6_c: f64,
+    pub d6_b: f64,
+    pub d8_c: f64,
+    pub d8_b: f64,
+    pub ebf6_c: f64,
+    pub ebf6_b: f64,
+    pub ebf8_c: f64,
+    pub ebf8_b: f64,
+}
+
+pub fn summarize_spsa_games(games: &[Game]) -> SpsaTelemetry {
+    let (agg, dlns, _) = collect_iter_telemetry(games);
+    let mut out = SpsaTelemetry {
+        mir_c: agg[0].mir,
+        mir_b: agg[1].mir,
+        rfh_c: agg[0].rfh as f64 / agg[0].moves.max(1) as f64,
+        rfh_b: agg[1].rfh as f64 / agg[1].moves.max(1) as f64,
+        bmc_c: agg[0].bmc as f64 / agg[0].moves.max(1) as f64,
+        bmc_b: agg[1].bmc as f64 / agg[1].moves.max(1) as f64,
+        swg_c: agg[0].swg / agg[0].moves.max(1) as f64,
+        swg_b: agg[1].swg / agg[1].moves.max(1) as f64,
+        ttfm_d_c: agg[0].ttfm_d / agg[0].ttfm_n.max(1) as f64,
+        ttfm_d_b: agg[1].ttfm_d / agg[1].ttfm_n.max(1) as f64,
+        ..Default::default()
+    };
+    let geo = |who: usize, d: usize| -> f64 {
+        let (s, n) = dlns[who][d];
+        if n > 0 { (s / n as f64).exp() } else { 0.0 }
+    };
+    out.d6_c = geo(0, 6);
+    out.d6_b = geo(1, 6);
+    out.d8_c = geo(0, 8);
+    out.d8_b = geo(1, 8);
+    let d5_c = geo(0, 5);
+    let d5_b = geo(1, 5);
+    let d7_c = geo(0, 7);
+    let d7_b = geo(1, 7);
+    out.ebf6_c = if d5_c > 0.0 { out.d6_c / d5_c } else { 0.0 };
+    out.ebf6_b = if d5_b > 0.0 { out.d6_b / d5_b } else { 0.0 };
+    out.ebf8_c = if d7_c > 0.0 { out.d8_c / d7_c } else { 0.0 };
+    out.ebf8_b = if d7_b > 0.0 { out.d8_b / d7_b } else { 0.0 };
+
+    let mut nodes = [0u64; 2];
+    let mut ms = [0u64; 2];
+    let mut depths: [Vec<u32>; 2] = [Vec::new(), Vec::new()];
+    let mut vl_sum = [0.0f64; 2];
+    let mut vl_n = [0u64; 2];
+    let mut blnd = [0u64; 2];
+    for g in games {
+        let e = explain(g);
+        if let Some((ply, _, _, _)) = e.off_pv_refutation {
+            if let Some(rec) = g.moves.iter().find(|r| r.ply == ply) {
+                if rec.mover == "candidate" {
+                    out.refut_c += 1;
+                } else if rec.mover == "baseline" {
+                    out.refut_b += 1;
+                }
+            }
+        }
+        for r in &g.moves {
+            let who = if r.mover == "candidate" { 0 } else if r.mover == "baseline" { 1 } else { continue };
+            if let (Some(n), Some(m)) = (r.nodes, r.ms) {
+                nodes[who] += n;
+                ms[who] += m;
+            }
+            if let Some(d) = r.depth {
+                depths[who].push(d);
+            }
+        }
+        let ok = |r: &Rec| r.mate.is_none() && r.score.map_or(false, |s| s.abs() <= 1500);
+        let scored: Vec<&Rec> = g.moves.iter().filter(|r| ok(r)).collect();
+        for w in scored.windows(2) {
+            if w[1].ply != w[0].ply + 1 {
+                continue;
+            }
+            let who = if w[0].mover == "candidate" { 0 } else if w[0].mover == "baseline" { 1 } else { continue };
+            let swing = (w[0].score.unwrap() + w[1].score.unwrap()) as f64;
+            vl_sum[who] += swing;
+            vl_n[who] += 1;
+            if swing > 150.0 {
+                blnd[who] += 1;
+            }
         }
     }
-    if pairs_with_it.len() < 20 || agg[0].moves == 0 || agg[1].moves == 0 {
+    for (who, dvec) in depths.iter_mut().enumerate() {
+        if !dvec.is_empty() {
+            dvec.sort_unstable();
+            let med = dvec[dvec.len() / 2];
+            if who == 0 { out.med_depth_c = med; } else { out.med_depth_b = med; }
+        }
+    }
+    out.knps_c = if ms[0] > 0 { nodes[0] / ms[0] } else { 0 };
+    out.knps_b = if ms[1] > 0 { nodes[1] / ms[1] } else { 0 };
+    out.vl_c = if vl_n[0] > 0 { vl_sum[0] / vl_n[0] as f64 } else { 0.0 };
+    out.vl_b = if vl_n[1] > 0 { vl_sum[1] / vl_n[1] as f64 } else { 0.0 };
+    out.blnd_pct_c = if vl_n[0] > 0 { 100.0 * blnd[0] as f64 / vl_n[0] as f64 } else { 0.0 };
+    out.blnd_pct_b = if vl_n[1] > 0 { 100.0 * blnd[1] as f64 / vl_n[1] as f64 } else { 0.0 };
+    out
+}
+
+/// Per-depth tree efficiency (geoN / EBF) & iterative-deepening search stability from `"it"` telemetry.
+fn insight_iters(games: &[Game]) -> String {
+    let (agg, dlns, full_pairs) = collect_iter_telemetry(games);
+    if full_pairs < 20 || agg[0].moves == 0 || agg[1].moves == 0 {
         return String::new();
     }
     let mut out = String::from("  per-depth search telemetry & EBF (from completed ID iterations):\n");
@@ -895,18 +1025,18 @@ fn insight_iters(games: &[Game]) -> String {
         );
     }
     let mut prev_geo: [Option<f64>; 2] = [None, None];
-    for d in 2..MAXD {
-        if dlns[d][0].1 < 30 || dlns[d][1].1 < 30 {
+    for d in 2..MAX_IT_DEPTH {
+        if dlns[0][d].1 < 30 || dlns[1][d].1 < 30 {
             prev_geo = [None, None];
             continue;
         }
-        let gc = (dlns[d][0].0 / dlns[d][0].1 as f64).exp();
-        let gb = (dlns[d][1].0 / dlns[d][1].1 as f64).exp();
+        let gc = (dlns[0][d].0 / dlns[0][d].1 as f64).exp();
+        let gb = (dlns[1][d].0 / dlns[1][d].1 as f64).exp();
         let ebf_c = prev_geo[0].map(|p| format!("{:.2}", gc / p)).unwrap_or_else(|| "   -".into());
         let ebf_b = prev_geo[1].map(|p| format!("{:.2}", gb / p)).unwrap_or_else(|| "   -".into());
         out += &format!(
             "    d={d:<2} geoN cand {:>7.0} (EBF {ebf_c:>4}) | base {:>7.0} (EBF {ebf_b:>4}) | n={}/{}\n",
-            gc, gb, dlns[d][0].1, dlns[d][1].1
+            gc, gb, dlns[0][d].1, dlns[1][d].1
         );
         prev_geo = [Some(gc), Some(gb)];
     }

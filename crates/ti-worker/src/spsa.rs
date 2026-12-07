@@ -177,14 +177,45 @@ fn run(args: &[String]) -> Result<(), String> {
             return Err(format!("--fitness stage: knob '{}' has no bucket (write name@0..15)", k.0.name));
         }
     }
+    let mut init_overrides: HashMap<String, f64> = HashMap::new();
+    if let Some(spec) = flag(args, "--init") {
+        for kv in spec.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+            let (n, v) = kv.split_once('=').ok_or_else(|| format!("--init: expected name=val, got '{kv}'"))?;
+            let val: f64 = v.trim().parse().map_err(|_| format!("--init: bad value '{v}'"))?;
+            init_overrides.insert(n.trim().to_string(), val);
+        }
+    }
+    if let Some(p) = flag(args, "--init-file") {
+        let txt = fs::read_to_string(&p).map_err(|e| format!("--init-file {p}: {e}"))?;
+        for line in txt.lines() {
+            let clean = line.split('#').next().unwrap_or("").trim();
+            if clean.is_empty() {
+                continue;
+            }
+            for kv in clean.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                if let Some((n, v)) = kv.split_once('=') {
+                    let val: f64 = v.trim().parse().map_err(|_| format!("--init-file {p}: bad value '{v}'"))?;
+                    init_overrides.insert(n.trim().to_string(), val);
+                } else {
+                    let mut it = kv.split_whitespace();
+                    if let (Some(n), Some(v)) = (it.next(), it.next()) {
+                        let val: f64 = v.parse().map_err(|_| format!("--init-file {p}: bad value '{v}'"))?;
+                        init_overrides.insert(n.to_string(), val);
+                    }
+                }
+            }
+        }
+    }
+    let book_shuffle = args.iter().any(|a| a == "--book-shuffle");
     let defaults = engine_defaults(&exe)?;
     let mut theta: Vec<f64> = Vec::new();
     for k in &knobs {
-        match defaults.get(&k.name) {
-            Some(d) => theta.push(*d),
+        match init_overrides.get(&k.name).copied().or_else(|| defaults.get(&k.name).copied()) {
+            Some(d) => theta.push(d.clamp(k.lo, k.hi)),
             None => return Err(format!("knob '{}' is not in `{exe} tune-list`", k.name)),
         }
     }
+    let init_theta = theta.clone();
     let mut k0 = 0usize;
     if resume {
         if let Some((k, th)) = last_theta(&out_path, &knobs) {
@@ -216,6 +247,13 @@ fn run(args: &[String]) -> Result<(), String> {
     // iteration, and the sprt child sees the same files (TI_STOP_DIR) and ends its match early; a cut-short iteration is
     // discarded (not logged, theta unchanged), so the same command + --resume replays it.
     let run_dir = Path::new(&out_path).parent().map(|p| if p.as_os_str().is_empty() { std::path::PathBuf::from(".") } else { p.to_path_buf() }).unwrap_or_else(|| ".".into());
+    let tel_path = format!("{out_path}.telemetry.tsv");
+    if k0 == 0 || !Path::new(&tel_path).exists() {
+        let _ = fs::write(
+            &tel_path,
+            "iter\tnodes\tw\tl\td\tscore\tR\tmir_plus\tmir_minus\trfh_plus\trfh_minus\tbmc_plus\tbmc_minus\tswg_plus\tswg_minus\tvl_plus\tvl_minus\tblnd_plus\tblnd_minus\trefut_plus\trefut_minus\td6_plus\td6_minus\td8_plus\td8_minus\tebf6_plus\tebf6_minus\tebf8_plus\tebf8_minus\tknps_plus\tknps_minus\n",
+        );
+    }
     for k in k0..iters {
         if let Some(f) = crate::stopctl::requested(Some(&run_dir)) {
             println!("[spsa] STOPPED by {f} before iteration {k}: {out_path} holds every finished iteration; the same command + --resume continues");
@@ -233,22 +271,22 @@ fn run(args: &[String]) -> Result<(), String> {
         };
         let cmd = |th: &[f64]| format!("{exe} serve --tune {} --network {net}{}", tune_arg(&knobs, th), engine_args.as_ref().map(|a| format!(" {a}")).unwrap_or_default());
         let games_out = run_dir.join("spsa_games").join(format!("k{k}.log"));
-        if fitness == "stage" {
-            let _ = fs::create_dir_all(run_dir.join("spsa_games"));
-            // a replayed (resumed) iteration starts from an empty game file
-            let _ = fs::remove_file(&games_out);
-            let _ = fs::remove_file(format!("{}.games.jsonl", games_out.display()));
-        }
+        let _ = fs::create_dir_all(run_dir.join("spsa_games"));
+        let _ = fs::remove_file(&games_out);
+        let _ = fs::remove_file(format!("{}.games.jsonl", games_out.display()));
         let mut sprt = Command::new(&me);
-        sprt.args(["sprt", "--candidate", &cmd(&plus), "--baseline", &cmd(&minus)]);
-        if fitness == "stage" {
-            sprt.args(["--out", &games_out.display().to_string()]);
-        }
+        sprt.args(["sprt", "--candidate", &cmd(&plus), "--baseline", &cmd(&minus), "--out", &games_out.display().to_string()]);
         if let Some(r) = &rules {
             sprt.args(["--rules", r]);
         }
+        if book_shuffle {
+            let iter_seed = crate::dag::splitmix(seed ^ (k as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15)).max(1);
+            sprt.args(["--book-shuffle", "--book-seed", &iter_seed.to_string()]);
+        } else {
+            sprt.args(["--book0", &(book0 + k * pairs).to_string()]);
+        }
         let o = sprt
-            .args(["--book", &book, "--book0", &(book0 + k * pairs).to_string(), "--nodes", &nd.to_string()])
+            .args(["--book", &book, "--nodes", &nd.to_string()])
             .args(["--max-games", &(pairs * 2).to_string(), "--threads", &threads.to_string()])
             .args(["--elo0", "-1000", "--elo1", "1000", "--non-main-ab"])
             .env("TI_STOP_DIR", &run_dir)
@@ -267,11 +305,17 @@ fn run(args: &[String]) -> Result<(), String> {
         let r = 2.0 * score - 1.0;
         let mut rk = vec![if fitness == "stage" { 0.0 } else { r }; knobs.len()];
         let mut stage_txt = String::new();
+        let jl = format!("{}.games.jsonl", games_out.display());
+        let jl_text = fs::read_to_string(&jl).map_err(|e| format!("iteration {k}: {jl}: {e}"))?;
+        let parsed_games: Vec<crate::games::Game> = jl_text
+            .lines()
+            .filter(|l| !l.trim().is_empty())
+            .map(crate::games::parse_game)
+            .collect::<Result<_, _>>()
+            .map_err(|e| format!("iteration {k}: {jl}: {e}"))?;
+        let tel = crate::games::summarize_spsa_games(&parsed_games);
         if fitness == "stage" {
-            let jl = format!("{}.games.jsonl", games_out.display());
-            let text = fs::read_to_string(&jl).map_err(|e| format!("iteration {k}: {jl}: {e}"))?;
-            let games: Vec<crate::games::Game> = text.lines().filter(|l| !l.trim().is_empty()).map(crate::games::parse_game).collect::<Result<_, _>>().map_err(|e| format!("iteration {k}: {jl}: {e}"))?;
-            let per = crate::games::bucket_value_lost_diffs(&games);
+            let per = crate::games::bucket_value_lost_diffs(&parsed_games);
             let mut rb = [None; 16];
             for b in 0..16 {
                 if !per[b].0.is_empty() {
@@ -289,8 +333,36 @@ fn run(args: &[String]) -> Result<(), String> {
         for i in 0..knobs.len() {
             theta[i] = (theta[i] + ak[i] * rk[i] * delta[i]).clamp(knobs[i].lo, knobs[i].hi);
         }
+        let drift_txt = knobs
+            .iter()
+            .enumerate()
+            .filter_map(|(i, kn)| {
+                let dlt = theta[i] - init_theta[i];
+                if dlt.abs() >= 0.5 { Some(format!("{}={:+.1}", kn.name, dlt)) } else { None }
+            })
+            .take(12)
+            .collect::<Vec<_>>()
+            .join(",");
+        let tel_line = format!(
+            "tree[mir={}/{} rfh={:.2}/{:.2} bmc={:.2}/{:.2} swg={:.0}/{:.0} ttfm={:.1}/{:.1} vl={:.1}/{:.1} blnd={:.1}%/{:.1}% refut={}/{} d6={:.0}/{:.0} d8={:.0}/{:.0} ebf6={:.2}/{:.2} ebf8={:.2}/{:.2} knps={}/{}]",
+            tel.mir_c, tel.mir_b, tel.rfh_c, tel.rfh_b, tel.bmc_c, tel.bmc_b, tel.swg_c, tel.swg_b,
+            tel.ttfm_d_c, tel.ttfm_d_b,
+            tel.vl_c, tel.vl_b, tel.blnd_pct_c, tel.blnd_pct_b, tel.refut_c, tel.refut_b,
+            tel.d6_c, tel.d6_b, tel.d8_c, tel.d8_b, tel.ebf6_c, tel.ebf6_b, tel.ebf8_c, tel.ebf8_b,
+            tel.knps_c, tel.knps_b
+        );
+        if let Ok(mut tf) = fs::OpenOptions::new().create(true).append(true).open(&tel_path) {
+            let _ = writeln!(
+                tf,
+                "{k}\t{nd}\t{w}\t{l}\t{d}\t{score:.4}\t{r:+.3}\t{}\t{}\t{:.3}\t{:.3}\t{:.3}\t{:.3}\t{:.1}\t{:.1}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{}\t{}\t{:.0}\t{:.0}\t{:.0}\t{:.0}\t{:.2}\t{:.2}\t{:.2}\t{:.2}\t{}\t{}",
+                tel.mir_c, tel.mir_b, tel.rfh_c, tel.rfh_b, tel.bmc_c, tel.bmc_b, tel.swg_c, tel.swg_b,
+                tel.vl_c, tel.vl_b, tel.blnd_pct_c, tel.blnd_pct_b, tel.refut_c, tel.refut_b,
+                tel.d6_c, tel.d6_b, tel.d8_c, tel.d8_b, tel.ebf6_c, tel.ebf6_b, tel.ebf8_c, tel.ebf8_b,
+                tel.knps_c, tel.knps_b
+            );
+        }
         let line = format!(
-            "k={k} nodes={nd} w={w} l={l} d={d} score={score:.4} R={r:+.3}{} plus={} theta_next={}",
+            "k={k} nodes={nd} w={w} l={l} d={d} score={score:.4} R={r:+.3}{} {tel_line} drift=[{drift_txt}] plus={} theta_next={}",
             if fitness == "stage" { format!(" stage_vl_diff(plus-better,cp/move/pairs):{stage_txt}") } else { String::new() },
             tune_arg(&knobs, &plus),
             tune_arg_float(&knobs, &theta)
