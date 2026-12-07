@@ -59,6 +59,20 @@ pub fn target_train_rw(r: &Rec, proof_blend: f32, rw: Option<Rw>) -> Target {
     }
 }
 
+/// Blend an online teacher logit into non-proven targets while keeping proven rows untouched.
+#[inline]
+pub fn blend_teacher_prob(dt: Target, teacher_logit: Option<f32>, teacher_weight: f32) -> f32 {
+    let Some(y) = teacher_logit else {
+        return dt.target;
+    };
+    if dt.proven >= 0 || teacher_weight <= 0.0 {
+        return dt.target;
+    }
+    let w = teacher_weight.clamp(0.0, 1.0);
+    let tp = 1.0 / (1.0 + (-y.clamp(-3.75, 3.75)).exp());
+    (1.0 - w) * dt.target + w * tp
+}
+
 /// D1275: result weight per NNUE phase bucket (16 buckets, `(empties * 16 / 50).min(15)`, the engine's bucket index).
 pub const RW_B: usize = 16;
 pub type Rw = [f32; RW_B];
@@ -249,5 +263,15 @@ mod tests {
         let tt = make_target(0.0, 0.5, Some(0.3));
         assert!((tt.target - (0.75 * 0.3 + 0.25 * 0.5)).abs() < 1e-6);
         assert_eq!(make_target(99999.0, 0.0, Some(0.3)).target, 1.0);
+
+        let unknown = Target { target: 0.4, proven: -1 };
+        let b_mid = blend_teacher_prob(unknown, Some(0.0), 0.5);
+        assert!((b_mid - 0.45).abs() < 1e-6);
+        let b_hi = blend_teacher_prob(unknown, Some(10.0), 0.5);
+        let want_tp = 1.0 / (1.0 + (-3.75f32).exp());
+        assert!((b_hi - (0.5 * 0.4 + 0.5 * want_tp)).abs() < 1e-6);
+        assert_eq!(blend_teacher_prob(Target { target: 1.0, proven: 1 }, Some(-2.0), 0.5), 1.0);
+        assert_eq!(blend_teacher_prob(Target { target: 0.0, proven: 0 }, Some(2.0), 0.5), 0.0);
+        assert_eq!(blend_teacher_prob(unknown, None, 0.5), 0.4);
     }
 }

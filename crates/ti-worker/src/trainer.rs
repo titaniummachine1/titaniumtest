@@ -308,6 +308,14 @@ fn run_train_inner(args: &[String]) -> Result<(), String> {
                 } else {
                     None
                 },
+                teacher: f("--teacher"),
+                teacher_weight: {
+                    let tw = crate::flag_f64(args, "--teacher-weight").unwrap_or(0.5) as f32;
+                    if !tw.is_finite() || !(0.0..=1.0).contains(&tw) {
+                        return Err("--teacher-weight must be in 0..=1".into());
+                    }
+                    tw
+                },
             };
             if let Some(arch) = f("--arch") {
                 return crate::gpu_tnn5::run(crate::tnn5_train::Tnn5Arch::parse(&arch)?, cfg);

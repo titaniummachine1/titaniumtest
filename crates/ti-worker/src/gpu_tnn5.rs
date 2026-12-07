@@ -12,6 +12,7 @@ use bullet_trainer::{
 };
 use titanium::board::SQUARES;
 use titanium::nnfeat::{self, DELTA_BINS, GLOBAL_K};
+use titanium::nnue::Nnue;
 use titanium::pat3::{self, BORDER_D4_TOTAL, D4_RADII, POOL_REGIONS};
 use titanium::tnn5::Tnn5;
 
@@ -19,7 +20,7 @@ use crate::data::Rec;
 use crate::gpu::{GpuCfg, TdatReader, lr_at};
 use crate::layout::{from_col_major, to_col_major};
 use crate::mapper;
-use crate::targets::{rw_val_row, target_train_rw};
+use crate::targets::{blend_teacher_prob, rw_val_row, target_train_rw};
 use crate::tnn5_train::{self, T5A_L1, T5A_WIDTH, T5B_L1, T5B_L2, T5B_WIDTH, T5B32_WIDTH, T5B64_WIDTH, T5_BUCKETS, Tnn5Arch, Tnn5Net};
 use crate::trainer::{self, Tdat};
 
@@ -59,6 +60,8 @@ fn build_t5a(
     proof_blend: f32,
     rw: Option<crate::targets::Rw>,
     lw: Option<crate::targets::Rw>,
+    teacher: Option<Arc<Nnue>>,
+    teacher_weight: f32,
 ) -> (ModelInputsMapper<Rec>, ModelDefinition) {
     let nb = T5_BUCKETS;
     let inputs = ModelInputs::default()
@@ -81,7 +84,13 @@ fn build_t5a(
         let empties = b.empty().count_ones() as usize;
         let bucket = (empties * nb / 50).min(nb - 1);
         bk[0] = bucket as i32;
-        target[0] = target_train_rw(r, proof_blend, rw).target;
+        let dt = target_train_rw(r, proof_blend, rw);
+        let ty = if dt.proven < 0 && teacher_weight > 0.0 {
+            teacher.as_ref().map(|tn| tn.forward_with_dis(&b, 0.0).0)
+        } else {
+            None
+        };
+        target[0] = blend_teacher_prob(dt, ty, teacher_weight);
         wt[0] = row_weight(r, wsum_clip, lw);
         let (dus, _, gv) = nnfeat::global_features(&b);
         db_us[0] = dus as i32;
@@ -117,6 +126,8 @@ fn build_t5b(
     proof_blend: f32,
     rw: Option<crate::targets::Rw>,
     lw: Option<crate::targets::Rw>,
+    teacher: Option<Arc<Nnue>>,
+    teacher_weight: f32,
 ) -> (ModelInputsMapper<Rec>, ModelDefinition) {
     let nb = T5_BUCKETS;
     let pdim = POOL_REGIONS * w;
@@ -140,7 +151,13 @@ fn build_t5b(
         let empties = b.empty().count_ones() as usize;
         let bucket = (empties * nb / 50).min(nb - 1);
         bk[0] = bucket as i32;
-        target[0] = target_train_rw(r, proof_blend, rw).target;
+        let dt = target_train_rw(r, proof_blend, rw);
+        let ty = if dt.proven < 0 && teacher_weight > 0.0 {
+            teacher.as_ref().map(|tn| tn.forward_with_dis(&b, 0.0).0)
+        } else {
+            None
+        };
+        target[0] = blend_teacher_prob(dt, ty, teacher_weight);
         wt[0] = row_weight(r, wsum_clip, lw);
         let (dus, _, gv) = nnfeat::global_features(&b);
         db_us[0] = dus as i32;
@@ -182,12 +199,14 @@ fn build(
     proof_blend: f32,
     rw: Option<crate::targets::Rw>,
     lw: Option<crate::targets::Rw>,
+    teacher: Option<Arc<Nnue>>,
+    teacher_weight: f32,
 ) -> (ModelInputsMapper<Rec>, ModelDefinition) {
     match arch {
-        Tnn5Arch::T5A => build_t5a(d4, holdout, wsum_clip, proof_blend, rw, lw),
-        Tnn5Arch::T5B => build_t5b(T5B_WIDTH, d4, holdout, wsum_clip, proof_blend, rw, lw),
-        Tnn5Arch::T5B32 => build_t5b(T5B32_WIDTH, d4, holdout, wsum_clip, proof_blend, rw, lw),
-        Tnn5Arch::T5B64 => build_t5b(T5B64_WIDTH, d4, holdout, wsum_clip, proof_blend, rw, lw),
+        Tnn5Arch::T5A => build_t5a(d4, holdout, wsum_clip, proof_blend, rw, lw, teacher, teacher_weight),
+        Tnn5Arch::T5B => build_t5b(T5B_WIDTH, d4, holdout, wsum_clip, proof_blend, rw, lw, teacher, teacher_weight),
+        Tnn5Arch::T5B32 => build_t5b(T5B32_WIDTH, d4, holdout, wsum_clip, proof_blend, rw, lw, teacher, teacher_weight),
+        Tnn5Arch::T5B64 => build_t5b(T5B64_WIDTH, d4, holdout, wsum_clip, proof_blend, rw, lw, teacher, teacher_weight),
     }
 }
 
@@ -261,7 +280,7 @@ fn check_graph_parity<G: Gpu>(
 ) -> Result<(), String> {
     use bullet_trainer::model::ModelEvaluator;
     use bullet_trainer::run::{HostPool, Step};
-    let (mapper, defn) = build(net.arch, false, None, 0.0, 1.0, None, None);
+    let (mapper, defn) = build(net.arch, false, None, 0.0, 1.0, None, None, None, 0.0);
     let mut w = ModelWeights::new(&defn, 1);
     load_into(&mut w, net);
     let rt = extract(&w, net);
@@ -363,7 +382,20 @@ pub fn run(arch: Tnn5Arch, c: GpuCfg) -> Result<(), String> {
     } else if c.d4 && c.holdout.is_none() {
         println!("[d4-invariant] 1x BlockPerm pass without replacement (TNN5 {} is D4-invariant; skipping redundant 8x D4 duplicates)", arch.name());
     }
-    let (mapper, defn) = build(arch, c.holdout.is_some() && c.d4, c.holdout, c.wsum_clip, c.proof_blend, c.result_weight, c.loss_weight);
+    let teacher: Option<Arc<Nnue>> = match c.teacher.as_deref() {
+        Some(path) => {
+            let mut nn = Nnue::load(path).map_err(|e| format!("--teacher {path}: {e}"))?;
+            nn.drop_f32_reference();
+            println!(
+                "[distill] teacher {path} (fp={:016x}) weight {:.3} (proven rows stay exact)",
+                nn.fingerprint,
+                c.teacher_weight
+            );
+            Some(Arc::new(nn))
+        }
+        None => None,
+    };
+    let (mapper, defn) = build(arch, c.holdout.is_some() && c.d4, c.holdout, c.wsum_clip, c.proof_blend, c.result_weight, c.loss_weight, teacher, c.teacher_weight);
     let mut weights = ModelWeights::new(&defn, c.seed);
     load_into(&mut weights, &base);
     if let Some((muon_lr, mom)) = c.muon {

@@ -162,6 +162,10 @@ pub struct GpuCfg {
     pub muon: Option<(f32, f32)>,
     /// D1554: `--opt sfadamw` = Schedule-Free AdamW on every tensor (validated / exported on the averaged iterate x)
     pub sf: bool,
+    /// Optional NNUE/TNN5 teacher file path for online distillation (`--teacher FILE`).
+    pub teacher: Option<String>,
+    /// Blend weight in `[0.0, 1.0]` for teacher probability on non-proven rows (`--teacher-weight`, default `0.5`).
+    pub teacher_weight: f32,
 }
 
 /// Inputs, mapper and graph. Weight ids: ftw/ftb, psqw/psqb (psqb cancels in stm-ntm), l1w/l1b, l2w/l2b, outw/outb.
@@ -286,6 +290,9 @@ fn load_init(spec: &str) -> Result<TrainableNet, String> {
 }
 
 pub fn run(c: GpuCfg) -> Result<(), String> {
+    if c.teacher.is_some() {
+        return Err("--teacher is currently supported with --arch t5a/t5b/t5b32/t5b64".into());
+    }
     let device: Arc<Device<_>> = DefaultDevice::new(0).map_err(|e| format!("{e:?}"))?;
     run_on(device, c)
 }
