@@ -391,8 +391,9 @@ pub fn run_data(args: &[String]) -> ExitCode {
         Some("slice-policy") => crate::slicepol::run_slice_policy(args),
         Some("split-targets") => crate::gamedata::run_split_targets(args),
         Some("kata-book") => run_kata_book(args),
+        Some("extract-proven") => run_extract_proven(args),
         _ => {
-            eprintln!("usage: ti data <pack|sample|mix|stats|kata-book|check-targets|check-leak|chains|lambda|chain-audit|pack-games|games-stat|games-tdat|ltc-merge|bestmove|slice-policy> ...");
+            eprintln!("usage: ti data <pack|sample|mix|stats|kata-book|extract-proven|check-targets|check-leak|chains|lambda|chain-audit|pack-games|games-stat|games-tdat|ltc-merge|bestmove|slice-policy> ...");
             ExitCode::FAILURE
         }
     }
@@ -869,6 +870,92 @@ pub fn run_kata_book(args: &[String]) -> ExitCode {
     ExitCode::SUCCESS
 }
 
+/// `ti data extract-proven --data <in_stem> --out <out_stem> [--min-pk 1] [--no-dedup-d4] [--force]`
+/// Extract ONLY certified endgame proofs (`proof_kind >= min_pk` and `|cp| >= 98000`) from an older
+/// packed `.tdat`, leaving all tainted/unproven rows behind (with optional D4 deduplication keeping
+/// the highest `(proof_kind, wsum)` entry per D4 class).
+pub fn run_extract_proven(args: &[String]) -> ExitCode {
+    use std::collections::HashMap;
+    let Some(data) = crate::flag_str(args, "--data") else {
+        eprintln!("usage: ti data extract-proven --data <in_stem> --out <out_stem> [--min-pk 1] [--no-dedup-d4] [--force]");
+        return ExitCode::FAILURE;
+    };
+    let Some(out_stem) = crate::flag_str(args, "--out") else {
+        eprintln!("usage: ti data extract-proven --data <in_stem> --out <out_stem>");
+        return ExitCode::FAILURE;
+    };
+    let force = crate::has_flag(args, "--force");
+    let out_tdat = format!("{out_stem}.tdat");
+    if !force && std::path::Path::new(&out_tdat).exists() {
+        eprintln!("data extract-proven: {out_tdat} exists (pass --force)");
+        return ExitCode::FAILURE;
+    }
+    let min_pk = crate::flag_u64(args, "--min-pk").unwrap_or(1).clamp(1, 255) as u8;
+    let dedup_d4 = !crate::has_flag(args, "--no-dedup-d4");
+
+    let mut t = match crate::trainer::Tdat::open(&data) {
+        Ok(t) => t,
+        Err(e) => {
+            eprintln!("data extract-proven: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let t0 = std::time::Instant::now();
+    let mut buf = Vec::with_capacity(1 << 16);
+    let mut kept: Vec<Rec> = Vec::new();
+    let mut by_d4: HashMap<u64, usize> = HashMap::new();
+    let (mut scanned, mut matched, mut deduped) = (0usize, 0usize, 0usize);
+    let mut s = 0usize;
+    while s < t.rows {
+        buf.clear();
+        if let Err(e) = t.read_block(s, 1 << 16, &mut buf) {
+            eprintln!("data extract-proven: read: {e}");
+            return ExitCode::FAILURE;
+        }
+        s += buf.len();
+        for &r in &buf {
+            scanned += 1;
+            if r.proof_kind < min_pk || r.cp.abs() < 98_000.0 || (r.occ0 & r.occ1) != 0 || (r.occ0 | r.occ1) == 0 {
+                continue;
+            }
+            matched += 1;
+            if dedup_d4 {
+                let dk = crate::gamedata::d4_key(r.occ0, r.occ1, r.stm);
+                if let Some(&idx) = by_d4.get(&dk) {
+                    deduped += 1;
+                    let cur = kept[idx];
+                    if r.proof_kind > cur.proof_kind || (r.proof_kind == cur.proof_kind && r.wsum > cur.wsum) {
+                        kept[idx] = r;
+                    }
+                    continue;
+                }
+                by_d4.insert(dk, kept.len());
+            }
+            kept.push(r);
+        }
+    }
+    if kept.is_empty() {
+        eprintln!("data extract-proven: 0 proven rows matched in {data}");
+        return ExitCode::FAILURE;
+    }
+    if std::path::Path::new(&out_tdat).exists() {
+        let _ = std::fs::remove_file(&out_tdat);
+    }
+    let desc = format!("{data} [proof_kind>={min_pk}, dedup_d4={dedup_d4}]");
+    if let Err(e) = write_tdat_and_manifest(&out_stem, &desc, &kept) {
+        eprintln!("data extract-proven: {e}");
+        return ExitCode::FAILURE;
+    }
+    println!(
+        "data extract-proven: {} -> {out_tdat} ({} rows from {matched} proven / {scanned} scanned, {deduped} D4-collapsed, {:.1} MB) in {:.1}s",
+        data,
+        kept.len(),
+        (kept.len() * REC) as f64 / 1_048_576.0,
+        t0.elapsed().as_secs_f64()
+    );
+    ExitCode::SUCCESS
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -981,6 +1068,38 @@ mod tests {
         let (_, emp, line) = format_kata_book_line(own, opp, 0, 0, 18, 45).expect("startpos valid at emp 45");
         assert_eq!(emp, 45);
         assert!(crate::book::check(&format!("{line}\n")).is_ok());
+    }
+
+    #[test]
+    fn extract_proven_filters_poison_and_dedups_d4() {
+        let dir = std::env::temp_dir().join(format!("ti_extract_proven_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let b0 = titanium::Board::start().make(titanium::Move { from: 0, to: 1 });
+        let b1 = titanium::Board::start().make(titanium::Move { from: 48, to: 47 });
+        let mut r_unproven = Rec { occ0: b0.occ[0], occ1: b0.occ[1], outcome: 0.5, cp: 99990.0, wsum: 1.0, p3: 0.0, cp5k: 0.0, zx: 0, stm: b0.turn, teacher_kind: 2, proof_kind: 0, relabel_src: 200, ti_clash: 0 };
+        let mut r_p1 = r_unproven;
+        r_p1.proof_kind = 1;
+        let mut r_p6 = r_unproven;
+        r_p6.occ0 = b1.occ[0];
+        r_p6.occ1 = b1.occ[1];
+        r_p6.proof_kind = 6; // D4 twin of b0 with higher proof_kind -> wins collapse
+        r_unproven.cp = 50.0; // unproven normal row -> filtered out
+        let mut r_uncert_mate = r_unproven;
+        r_uncert_mate.cp = 99990.0; // pk == 0 mate -> filtered out
+
+        let in_stem = dir.join("in").to_string_lossy().into_owned();
+        let out_stem = dir.join("out").to_string_lossy().into_owned();
+        write_tdat_and_manifest(&in_stem, "test", &[r_unproven, r_uncert_mate, r_p1, r_p6]).unwrap();
+
+        let args: Vec<String> = ["--data", &in_stem, "--out", &out_stem, "--force"].iter().map(|s| s.to_string()).collect();
+        assert_eq!(run_extract_proven(&args), ExitCode::SUCCESS);
+        let mut t = crate::trainer::Tdat::open(&out_stem).unwrap();
+        assert_eq!(t.rows, 1);
+        let mut out = Vec::new();
+        t.read_block(0, 4, &mut out).unwrap();
+        assert_eq!(out[0].proof_kind, 6);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 
