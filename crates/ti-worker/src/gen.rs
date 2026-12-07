@@ -41,7 +41,7 @@
 //! CLEAN STOP (user D1174): a file named STOP in the --out folder (or `--stop-file PATH`) is checked before every new
 //! game: no new game starts, the games already being played finish and are written, the files are closed, exit 0.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::Write;
 use std::process::ExitCode;
@@ -50,7 +50,7 @@ use std::sync::Mutex;
 
 
 use titanium::nnue::Nnue;
-use titanium::search::{IterSnap, SearchResult, StopReason, MATE};
+use titanium::search::{SearchResult, StopReason, MATE};
 use titanium::{Board, Move, MoveList, SearchLimits, Searcher};
 
 const MATE_BOUND: i32 = MATE - 2000;
@@ -236,6 +236,77 @@ pub(crate) fn walk_pick(ml: &MoveList, rng: &mut u64) -> Option<Move> {
     pick
 }
 
+/// Sharded D4-canonical seen-set so walk/early opening plies get cold `armD` labeled
+/// AT MOST ONCE per distinct D4 position across a run (zero repeated `startpos` / ply-1 work).
+pub(crate) struct SeenOpenings {
+    shards: Vec<Mutex<HashSet<u64>>>,
+    per_shard_cap: usize,
+}
+
+impl SeenOpenings {
+    pub(crate) fn new(n_shards: usize, total_cap: usize) -> Self {
+        let n = n_shards.max(1);
+        Self {
+            shards: (0..n).map(|_| Mutex::new(HashSet::new())).collect(),
+            per_shard_cap: (total_cap / n).max(1),
+        }
+    }
+
+    pub(crate) fn claim(&self, key: u64) -> bool {
+        let idx = ((key ^ (key >> 32)) as usize) % self.shards.len();
+        let mut guard = self.shards[idx].lock().unwrap();
+        if guard.contains(&key) || guard.len() >= self.per_shard_cap {
+            return false;
+        }
+        guard.insert(key)
+    }
+}
+
+pub(crate) fn default_gen_seed() -> u64 {
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0x9E37_79B9_7F4A_7C15, |d| d.as_nanos() as u64);
+    let pid = std::process::id() as u64;
+    crate::dag::splitmix(nanos ^ pid.rotate_left(32) ^ 0x243F_6A88_85A3_08D3)
+}
+
+/// Run one cold `armD` label on `b` at `ply`, updating shared counters & optional `--label-dump`,
+/// and return `(lab, encoded_best_score_or_NO_SCORE)`.
+fn run_armd_label(
+    label_searcher: &mut Searcher,
+    nn: &Nnue,
+    b: &Board,
+    ply: u32,
+    game: u32,
+    cnt: &Counters,
+    label_dump: Option<&Mutex<std::io::BufWriter<std::fs::File>>>,
+) -> (crate::armlabel::ArmDLabel, i16) {
+    let lab = crate::armlabel::label_position_ply(label_searcher, nn, b.occ[0], b.occ[1], b.turn, ply);
+    cnt.armd_labels.fetch_add(1, Ordering::Relaxed);
+    cnt.armd_nodes.fetch_add(lab.nodes, Ordering::Relaxed);
+    *cnt.armd_reasons.lock().unwrap().entry(lab.reason).or_insert(0) += 1;
+    if lab.reason.starts_with("fuse") || lab.reason == "R4_depthcap" {
+        cnt.armd_fuse.fetch_add(1, Ordering::Relaxed);
+    }
+    let use_s = match lab.use_ {
+        crate::armlabel::LabelUse::Keep => "keep",
+        crate::armlabel::LabelUse::ProvenMate => { cnt.armd_skipped.fetch_add(1, Ordering::Relaxed); "mate:proven" }
+        crate::armlabel::LabelUse::DropPoison => { cnt.armd_poison.fetch_add(1, Ordering::Relaxed); "drop:poison" }
+        crate::armlabel::LabelUse::SkipTooEasy => { cnt.armd_skipped.fetch_add(1, Ordering::Relaxed); "skip:too-easy" }
+    };
+    if let Some(w) = label_dump {
+        // D24 canary join key: absolute position + full label. best_code is
+        // lab.best's move code (0 when None) — identical to ltc's code column.
+        let best_code = lab.best.map(titanium::ttcodec::move_code).unwrap_or(0);
+        let _ = writeln!(w.lock().unwrap(), "{game}\t{ply}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{best_code}", b.occ[0], b.occ[1], b.turn, lab.score, lab.nodes, lab.depth, lab.reason, use_s);
+    }
+    let ts = match lab.use_ {
+        crate::armlabel::LabelUse::Keep => titanium::ttcodec::enc_score(lab.score),
+        _ => crate::gamedata::NO_SCORE,
+    };
+    (lab, ts)
+}
+
 /// D2162: OS-held exclusive per-STEM lock for the whole worker run (fs2: LockFileEx on
 /// Windows, flock on Unix). Auto-releases on crash/kill; a second worker on the same
 /// STEM fails immediately instead of interleaving writes. The file itself may linger;
@@ -344,7 +415,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     // unlabeled plies, 50/50 clone-vs-jump then uniform in class, reroll on terminal or
     // |depth-2 score| > 250 cp at ply k. Disjoint across boxes via unique --seed, zero
     // shared state. --no-opening-walk restores the legacy stateful DAG exclusion.
-    let seed: u64 = crate::flag_u64(args, "--seed").unwrap_or(0x243F_6A88_85A3_08D3);
+    let seed: u64 = crate::flag_u64(args, "--seed").unwrap_or_else(default_gen_seed);
     let walk = !crate::has_flag(args, "--no-opening-walk");
     // D2162b: --cold-labels is now a no-op (labeler is always cold by default per D2299).
     if crate::has_flag(args, "--cold-labels") {
@@ -551,6 +622,9 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     id["shard"] = serde_json::json!(shard.map(|(k, n)| format!("{k}/{n} (2-ply openings by sequence hash, D1041)")));
     id["seed"] = serde_json::json!(seed);
     id["opening_walk"] = serde_json::json!(if walk { "stateless 6..=8 plies, 50/50 clone/jump, d2<=250cp gate" } else { "off (--no-opening-walk): stateful DAG exclusion" });
+    if use_armd {
+        id["opening_labels"] = serde_json::json!("unseen D4 walk/early plies cold-armD labeled once per distinct D4 key");
+    }
     id["started"] = serde_json::json!(std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs()));
     if let Err(e) = std::fs::write(format!("{stem}.engine.json"), serde_json::to_string_pretty(&id).unwrap_or_default()) {
         eprintln!("gen: cannot write {stem}.engine.json: {e}");
@@ -569,6 +643,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     let done = AtomicU32::new(0);
     let worker_id = AtomicU32::new(0);
     let cnt = Counters::default();
+    let seen_openings = SeenOpenings::new(64, 4_000_000);
     let err: Mutex<Option<String>> = Mutex::new(None);
     let t0 = std::time::Instant::now();
 
@@ -678,11 +753,13 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                             let mut kept = false;
                             for _ in 0..100 {
                                 let mut wb = start;
+                                let mut wboards: Vec<Board> = Vec::with_capacity(wk as usize);
                                 let mut wplayed: Vec<Move> = Vec::new();
                                 let mut ok = true;
                                 for _ in 0..wk {
                                     wb.legal_moves_dedup_into(&mut ml);
                                     let Some(mv) = walk_pick(&ml, &mut wrng) else { ok = false; break };
+                                    wboards.push(wb);
                                     wb = wb.make(mv);
                                     if wb.bz_over() { ok = false; break; }
                                     wplayed.push(mv);
@@ -698,13 +775,23 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                                     cnt.walk_rerolls.fetch_add(1, Ordering::Relaxed);
                                     continue;
                                 }
-                                // commit: walk plies are real game plies (played + plies for replay,
-                                // best_bin filler like other unlabeled plies; games-tdat drops filler).
-                                for mv in wplayed {
+                                // commit: walk plies are real game plies; label each unseen D4 opening position
+                                // once via cold armD (skipping repeated startpos / ply-1 boards as NO_SCORE filler).
+                                for (pi, (&wb_step, &mv)) in wboards.iter().zip(&wplayed).enumerate() {
                                     played.push(mv);
                                     plies_bin.push((titanium::ttcodec::move_code(mv), crate::gamedata::NO_SCORE));
-                                    best_bin.push((0u16, crate::gamedata::NO_SCORE));
-                                    cnt.unlabeled_plies.fetch_add(1, Ordering::Relaxed);
+                                    if use_armd && seen_openings.claim(crate::gamedata::d4_key(wb_step.occ[0], wb_step.occ[1], wb_step.turn)) {
+                                        let (lab, ts) = run_armd_label(&mut label_searcher, nn, &wb_step, pi as u32, game, &cnt, label_dump.as_ref());
+                                        if ts == crate::gamedata::NO_SCORE {
+                                            best_bin.push((0u16, crate::gamedata::NO_SCORE));
+                                            cnt.unlabeled_plies.fetch_add(1, Ordering::Relaxed);
+                                        } else {
+                                            best_bin.push((lab.best.map(titanium::ttcodec::move_code).unwrap_or(0), ts));
+                                        }
+                                    } else {
+                                        best_bin.push((0u16, crate::gamedata::NO_SCORE));
+                                        cnt.unlabeled_plies.fetch_add(1, Ordering::Relaxed);
+                                    }
                                 }
                                 b = wb;
                                 ply = wk;
@@ -744,53 +831,24 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                                 }
                             }
                             // First choice: the armD label's own move on labeled plies (a single cold run
-                            // doubles as move source + label; counsel D1/D2). Unlabeled plies (book skip,
-                            // R0 tail) and legacy mode keep the fixed-budget search exactly as before.
-                            // D2162: labeling starts at max(label_from_ply, walk k); walk plies are filler.
+                            // doubles as move source + label; counsel D1/D2). When `--no-opening-walk` skips
+                            // plies < label_from_ply, still cold-label each unseen D4 opening board once.
                             let unlabeled = tail || (use_armd && ply < label_from_ply.max(if walk { wk } else { 0 }));
                             let mut lab_best: Option<Move> = None;
                             let mut lab_ts: i16 = crate::gamedata::NO_SCORE;
-                            let mut lab_reason: &'static str = "";
-                            let mut lab_score: i32 = 0;
                             let first: titanium::search::SearchResult;
                             if use_armd && !unlabeled {
-                                let lab = crate::armlabel::label_position_ply(&mut label_searcher, nn, b.occ[0], b.occ[1], b.turn, ply as u32);
-                                cnt.armd_labels.fetch_add(1, Ordering::Relaxed);
-                                cnt.armd_nodes.fetch_add(lab.nodes, Ordering::Relaxed);
-                                *cnt.armd_reasons.lock().unwrap().entry(lab.reason).or_insert(0) += 1;
-                                if lab.reason.starts_with("fuse") || lab.reason == "R4_depthcap" {
-                                    cnt.armd_fuse.fetch_add(1, Ordering::Relaxed);
-                                }
-                                let use_s = match lab.use_ {
-                                    crate::armlabel::LabelUse::Keep => "keep",
-                                    crate::armlabel::LabelUse::ProvenMate => { cnt.armd_skipped.fetch_add(1, Ordering::Relaxed); "mate:proven" }
-                                    crate::armlabel::LabelUse::DropPoison => { cnt.armd_poison.fetch_add(1, Ordering::Relaxed); "drop:poison" }
-                                    crate::armlabel::LabelUse::SkipTooEasy => { cnt.armd_skipped.fetch_add(1, Ordering::Relaxed); "skip:too-easy" }
-                                };
-                                if let Some(w) = &label_dump {
-                                    // D24 canary join key: absolute position + full label. best_code is
-                                    // lab.best's move code (0 when None) — identical to ltc's code column.
-                                    let best_code = lab.best.map(titanium::ttcodec::move_code).unwrap_or(0);
-                                    let _ = writeln!(w.lock().unwrap(), "{game}\t{ply}\t{:016x}\t{:016x}\t{}\t{}\t{}\t{}\t{}\t{}\t{best_code}", b.occ[0], b.occ[1], b.turn, lab.score, lab.nodes, lab.depth, lab.reason, use_s);
-                                }
+                                let (lab, ts) = run_armd_label(&mut label_searcher, nn, &b, ply as u32, game, &cnt, label_dump.as_ref());
                                 lab_best = lab.best;
-                                lab_ts = match lab.use_ {
-                                    crate::armlabel::LabelUse::Keep => titanium::ttcodec::enc_score(lab.score),
-                                    _ => crate::gamedata::NO_SCORE,
-                                };
-                                lab_reason = lab.reason;
-                                lab_score = lab.score;
+                                lab_ts = ts;
                                 // R0 tail trigger (counsel D3): two consecutive labeled R0 plies with
                                 // the same absolute leader; movers alternate, so equal leader = opposite signs.
-                                match r0_tail_update(&mut prev_r0, lab.reason, lab.score, b.turn) {
-                                    Some(leader) => {
-                                        if !tail {
-                                            tail = true;
-                                            trigger_leader = Some(leader);
-                                            cnt.tail_games.fetch_add(1, Ordering::Relaxed);
-                                        }
+                                if let Some(leader) = r0_tail_update(&mut prev_r0, lab.reason, lab.score, b.turn) {
+                                    if !tail {
+                                        tail = true;
+                                        trigger_leader = Some(leader);
+                                        cnt.tail_games.fetch_add(1, Ordering::Relaxed);
                                     }
-                                    None => {}
                                 }
                                 match lab.best {
                                     Some(m0) => {
@@ -806,14 +864,19 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                                         // fuse_no_depth (no iterations ran): fall back to the fixed search for the move
                                         let f = searcher.search_bz(&b, &limits);
                                         cnt.searches.fetch_add(1, Ordering::Relaxed);
-                                        let Some(m0) = f.best else { break };
+                                        let Some(_m0) = f.best else { break };
                                         first = f;
                                     }
                                 }
                             } else {
+                                if use_armd && !tail && seen_openings.claim(crate::gamedata::d4_key(b.occ[0], b.occ[1], b.turn)) {
+                                    let (lab, ts) = run_armd_label(&mut label_searcher, nn, &b, ply as u32, game, &cnt, label_dump.as_ref());
+                                    lab_best = lab.best;
+                                    lab_ts = ts;
+                                }
                                 let f = searcher.search_bz(&b, &limits);
                                 cnt.searches.fetch_add(1, Ordering::Relaxed);
-                                let Some(m0) = f.best else { break };
+                                let Some(_m0) = f.best else { break };
                                 first = f;
                             }
                             let Some(m0) = first.best else { break };
@@ -880,10 +943,10 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                             // best-move label: armD's own best on labeled plies (computed above, same cold run
                             // as the first choice); (0, NO_SCORE) filler on unlabeled plies so best_bin stays
                             // aligned with plies_bin; legacy fixed-budget best exactly as before.
-                            let (tm, ts): (u16, i16) = if use_armd && !unlabeled {
+                            let (tm, ts): (u16, i16) = if use_armd && (!unlabeled || lab_ts != crate::gamedata::NO_SCORE) {
                                 (titanium::ttcodec::move_code(lab_best.unwrap_or(mv)), lab_ts)
                             } else if use_armd {
-                                // Unlabeled ply (opening skip / R0 tail fast playout): filler keeps
+                                // Unlabeled ply (repeat opening / R0 tail / dropped poison): filler keeps
                                 // best_bin aligned with plies_bin; games-tdat drops filler plies.
                                 cnt.unlabeled_plies.fetch_add(1, Ordering::Relaxed);
                                 (0u16, crate::gamedata::NO_SCORE)
@@ -1005,6 +1068,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
 #[cfg(test)]
 mod gen_mate_guard_tests {
     use super::*;
+    use titanium::search::IterSnap;
     use titanium::ttcodec::{dec_score, enc_score};
 
     fn snap(depth: u8, score: i32) -> IterSnap {
@@ -1176,5 +1240,36 @@ mod fixed_budget_gating_tests {
         drop(held);
         assert!(acquire_stem_lock(&stem).is_ok(), "must succeed after release");
         std::fs::remove_file(format!("{stem}.lock")).ok();
+    }
+
+    #[test]
+    fn seen_openings_claims_once_and_respects_d4_symmetry_and_cap() {
+        use super::SeenOpenings;
+        use crate::gamedata::d4_key;
+        use titanium::Board;
+        let seen = SeenOpenings::new(4, 8);
+        let b = Board::start().make(titanium::Move { from: 0, to: 1 });
+        let b_rot = Board::start().make(titanium::Move { from: 48, to: 47 });
+        let b_trans = Board::start().make(titanium::Move { from: 0, to: 7 });
+        let k0 = d4_key(b.occ[0], b.occ[1], b.turn);
+        let k_rot = d4_key(b_rot.occ[0], b_rot.occ[1], b_rot.turn);
+        let k_trans = d4_key(b_trans.occ[0], b_trans.occ[1], b_trans.turn);
+        assert_eq!(k0, k_rot);
+        assert_eq!(k0, k_trans);
+        assert!(seen.claim(k0), "first visit must be claimed for labeling");
+        assert!(!seen.claim(k_rot), "D4 rotation repeat must not be relabeled");
+        assert!(!seen.claim(k_trans), "D4 reflection repeat must not be relabeled");
+        let mut claimed = 1usize;
+        for x in 1u64..100 {
+            if seen.claim(x * 1315423911 + 7) {
+                claimed += 1;
+            }
+        }
+        assert!(claimed <= 8, "cap must bound memory usage (got {claimed})");
+    }
+
+    #[test]
+    fn default_gen_seed_is_nonzero() {
+        assert_ne!(super::default_gen_seed(), 0);
     }
 }

@@ -84,10 +84,13 @@ fn busy_processes() -> Vec<String> {
     let Ok(out) = Command::new("tasklist").args(["/FO", "CSV", "/NH"]).output() else { return vec![] };
     let mut found = vec![];
     let mut ti_count = 0;
+    let mut worker_count = 0;
     for line in String::from_utf8_lossy(&out.stdout).lines() {
         let name = line.split(',').next().unwrap_or("").trim_matches('"').to_lowercase();
         if name == "ti.exe" {
             ti_count += 1;
+        } else if name == "ti-worker.exe" {
+            worker_count += 1;
         } else if ["titanium-cli.exe", "zataxx.exe", "cargo.exe", "rustc.exe", "python.exe"].contains(&name.as_str())
             || name.starts_with("moonbird")
         {
@@ -96,6 +99,9 @@ fn busy_processes() -> Vec<String> {
     }
     if ti_count > 1 {
         found.push("ti.exe (another)".into());
+    }
+    if worker_count > 1 {
+        found.push("ti-worker.exe (another)".into());
     }
     found.sort();
     found.dedup();
@@ -761,7 +767,10 @@ fn gate(args: &[String]) -> Result<ExitCode, String> {
     let gen_running = Command::new("tasklist")
         .args(["/FO", "CSV", "/NH"])
         .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).to_lowercase().contains("\"ti_gen.exe\""))
+        .map(|o| {
+            let s = String::from_utf8_lossy(&o.stdout).to_lowercase();
+            s.contains("\"ti_gen.exe\"") || s.lines().filter(|l| l.starts_with("\"ti-worker.exe\"")).count() > 1
+        })
         .unwrap_or(false);
     let dag_db = std::env::var("TI_SEQ_DAG").unwrap_or_else(|_| "C:/gitProjects/titanium-ataxx/data/dag/seq_dag.db".into());
     if gen_running {
