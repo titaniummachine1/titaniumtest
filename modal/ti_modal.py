@@ -30,11 +30,17 @@ PATCH = (
 )
 CPU = float(os.environ.get("TI_CPU", "4"))  # vCPUs of the container (loader threads); the loader may be the cap, see REVIEW_NOTES N4
 RUSTFLAGS = "-C target-cpu=x86-64-v3 -L /usr/local/cuda/lib64/stubs"
-BUILD = "cd /src/hub && CUDA_PATH=/usr/local/cuda RUSTFLAGS='%s' $HOME/.cargo/bin/cargo build --release -p ti-worker --features cuda --bin ti-worker" % RUSTFLAGS
+GIT_HEAD = (
+    __import__("subprocess").check_output(["git", "-C", HUB_REPO, "rev-parse", "HEAD"], text=True).strip()
+    if modal.is_local()
+    else "modal"
+)
+MODAL_BUILD_ENV = "CUDA_PATH=/usr/local/cuda TI_ALLOW_OPTIMIZED=1 TI_HUB_ALLOW_BUILD=1 TI_HUB_GIT_HEAD='%s' RUSTFLAGS='%s'" % (GIT_HEAD, RUSTFLAGS)
+BUILD = "cd /src/hub && %s $HOME/.cargo/bin/cargo build --release -p ti-worker --features cuda --bin ti-worker" % MODAL_BUILD_ENV
 # CPU-only build: the CUDA binary links libcuda.so.1 and cannot even start on a CPU
 # container, so game generation uses a second, CUDA-free binary. A separate target
 # dir keeps both builds cached in the image layer.
-BUILD_CPU = "cd /src/hub && CARGO_TARGET_DIR=/src/hub/target-cpu RUSTFLAGS='%s' $HOME/.cargo/bin/cargo build --release -p ti-worker --bin ti-worker" % RUSTFLAGS
+BUILD_CPU = "cd /src/hub && CARGO_TARGET_DIR=/src/hub/target-cpu %s $HOME/.cargo/bin/cargo build --release -p ti-worker --bin ti-worker" % MODAL_BUILD_ENV
 
 
 def _snapshot():
@@ -90,7 +96,7 @@ image = (
         BUILD,
         "rm -rf /src/hub/crates /src/hub/target/release/ti* /src/hub/target/release/deps/ti* /src/hub/target/release/.fingerprint/ti*",
     )
-    .add_local_file(HUB + r"\tools\hub_hash.rs", "/src/hub/tools/hub_hash.rs", copy=True)
+    .add_local_dir(HUB + r"\tools", "/src/hub/tools", copy=True)
     .add_local_dir(HUB + r"\crates", "/src/hub/crates", copy=True)
     .run_commands(BUILD + " && cp target/release/ti-worker /usr/local/bin/ti-cuda" + " && " + BUILD_CPU + " && cp target-cpu/release/ti-worker /usr/local/bin/ti")
 )
@@ -118,7 +124,7 @@ def run(tag: str, args: str, timeout_min: int = 30) -> int:
     sh("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader; nproc")
     os.makedirs("/vol/runs/%s" % tag, exist_ok=True)
     # GPU function: the CUDA build (the image keeps `ti` = CPU-only build for the gen containers)
-    rc = sh("timeout %dm ti-cuda %s" % (timeout_min, args))
+    rc = sh("TI_ALLOW_UNSTAMPED=1 timeout %dm ti-cuda %s" % (timeout_min, args))
     if rc == 124:
         print("TIMEOUT: killed after %d min (cost cap)" % timeout_min)
     vol.commit()
@@ -147,7 +153,7 @@ def gen(tag: str, shard: int, games: int, time_ms: int = 100, timeout_min: int =
     out = "/vol/runs/%s/shard%03d" % (tag, shard)
     # botzone rules are built into `ti gen` (bz_over/bz_counts); no flags needed
     cmd = (
-        "timeout %dm ti gen --out %s.jsonl --games %d --time-ms %d "
+        "TI_ALLOW_UNSTAMPED=1 timeout %dm ti gen --out %s.jsonl --games %d --time-ms %d "
         "--book /vol/data/book50k_std5k.txt --book0 %d --tt-bits 18"
     ) % (timeout_min, out, games, time_ms, book0)
     rc = sh(cmd)
