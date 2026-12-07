@@ -128,14 +128,19 @@ pub fn parse_lw(buckets: Option<String>) -> Result<Option<Rw>, String> {
     Ok(Some(a))
 }
 
-/// Val rows for a `--result-weight-phase` run: rewrites `outcome` so that `target_of` (0.75*sig + 0.25*outcome) equals the
-/// run's training target; guard / plateau / early stop then watch the loss the run actually trains on.
-pub fn rw_val_row(mut r: Rec, rw: Rw) -> Rec {
-    let t = target_train_rw(&r, 1.0, Some(rw));
+/// Val rows for a `--result-weight-phase` / `--teacher` run: rewrites `outcome` so that `target_of` (0.75*sig + 0.25*outcome)
+/// equals the run's training target; guard / plateau / early stop (LAWS C15) then watch the loss the run actually trains on.
+pub fn val_target_row(mut r: Rec, rw: Option<Rw>, teacher_logit: Option<f32>, teacher_weight: f32) -> Rec {
+    let t = target_train_rw(&r, 1.0, rw);
     if t.proven < 0 {
-        r.outcome = (t.target - 0.75 * sigmoid_cp(r.cp)) / 0.25;
+        let target = blend_teacher_prob(t, teacher_logit, teacher_weight);
+        r.outcome = (target - 0.75 * sigmoid_cp(r.cp)) / 0.25;
     }
     r
+}
+
+pub fn rw_val_row(r: Rec, rw: Rw) -> Rec {
+    val_target_row(r, Some(rw), None, 0.0)
 }
 
 #[cfg(test)]
@@ -182,6 +187,13 @@ mod proof_blend_tests {
         assert_eq!(target_train_rw(&rec(99_000.0, 0.0), 1.0, Some(p)).target, 1.0); // proofs untouched
         let v = rw_val_row(open, p);
         assert!((target_of(&v).target - t).abs() < 1e-6);
+
+        let tv = val_target_row(open, Some(p), Some(1.0), 0.5);
+        let tp = 1.0 / (1.0 + (-1.0f32).exp());
+        let want_tv = 0.5 * t + 0.5 * tp;
+        assert!((target_of(&tv).target - want_tv).abs() < 1e-6);
+        let proven_tv = val_target_row(rec(99_000.0, 0.0), Some(p), Some(-2.0), 0.5);
+        assert_eq!(target_of(&proven_tv).target, 1.0);
     }
 
     #[test]

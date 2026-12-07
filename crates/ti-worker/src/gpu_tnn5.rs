@@ -20,7 +20,7 @@ use crate::data::Rec;
 use crate::gpu::{GpuCfg, TdatReader, lr_at};
 use crate::layout::{from_col_major, to_col_major};
 use crate::mapper;
-use crate::targets::{blend_teacher_prob, rw_val_row, target_train_rw};
+use crate::targets::{blend_teacher_prob, target_train_rw, val_target_row};
 use crate::tnn5_train::{self, T5A_L1, T5A_WIDTH, T5B_L1, T5B_L2, T5B_WIDTH, T5B32_WIDTH, T5B64_WIDTH, T5_BUCKETS, Tnn5Arch, Tnn5Net};
 use crate::trainer::{self, Tdat};
 
@@ -395,7 +395,7 @@ pub fn run(arch: Tnn5Arch, c: GpuCfg) -> Result<(), String> {
         }
         None => None,
     };
-    let (mapper, defn) = build(arch, c.holdout.is_some() && c.d4, c.holdout, c.wsum_clip, c.proof_blend, c.result_weight, c.loss_weight, teacher, c.teacher_weight);
+    let (mapper, defn) = build(arch, c.holdout.is_some() && c.d4, c.holdout, c.wsum_clip, c.proof_blend, c.result_weight, c.loss_weight, teacher.clone(), c.teacher_weight);
     let mut weights = ModelWeights::new(&defn, c.seed);
     load_into(&mut weights, &base);
     if let Some((muon_lr, mom)) = c.muon {
@@ -438,18 +438,39 @@ pub fn run(arch: Tnn5Arch, c: GpuCfg) -> Result<(), String> {
         let p = crate::gpumuon::MuonSfParams { sf, shapes, muon_lr, lr0: c.lr, mom };
         let opt = Optimiser::<_, crate::gpumuon::MuonSfAdamW<_>>::new(defn, weights, device, p)
             .map_err(|e| format!("{e:?}"))?;
-        return train_with(opt, c, base, mapper, Some(reg));
+        return train_with(opt, c, base, mapper, Some(reg), teacher);
     }
     if c.sf {
         let reg = crate::gpusf::SfReg::<_>::default();
         let p = crate::gpusf::SfParams { reg: reg.clone(), ..Default::default() };
         let opt = Optimiser::<_, crate::gpusf::SfAdamW<_>>::new(defn, weights, device, p)
             .map_err(|e| format!("{e:?}"))?;
-        return train_with(opt, c, base, mapper, Some(reg));
+        return train_with(opt, c, base, mapper, Some(reg), teacher);
     }
     let params = RangerParams { decay: 0.0, beta1: 0.9, beta2: 0.999, min_weight: -1.98, max_weight: 1.98, alpha: 0.5, k: 6 };
     let opt = Optimiser::<_, Ranger<_>>::new(defn, weights, device, params).map_err(|e| format!("{e:?}"))?;
-    train_with(opt, c, base, mapper, None)
+    train_with(opt, c, base, mapper, None, teacher)
+}
+
+fn rewrite_val_rows(rows: &mut [Rec], threads: usize, rw: Option<crate::targets::Rw>, teacher: Option<&Nnue>, teacher_weight: f32) {
+    if rw.is_none() && (teacher.is_none() || teacher_weight <= 0.0) {
+        return;
+    }
+    let part = (rows.len() / threads.max(1)).max(1);
+    std::thread::scope(|s| {
+        for ch in rows.chunks_mut(part) {
+            s.spawn(move || {
+                for r in ch {
+                    let ty = if r.cp.abs() < crate::targets::MATE - crate::targets::MATE_BOUND_PLIES && teacher_weight > 0.0 {
+                        teacher.map(|tn| tn.forward_with_dis(&mapper::board_of(r, 0), 0.0).0)
+                    } else {
+                        None
+                    };
+                    *r = val_target_row(*r, rw, ty, teacher_weight);
+                }
+            });
+        }
+    });
 }
 
 fn train_with<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
@@ -458,6 +479,7 @@ fn train_with<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
     base: Tnn5Net,
     mapper: ModelInputsMapper<Rec>,
     sf_reg: Option<crate::gpusf::SfReg<G>>,
+    teacher: Option<Arc<Nnue>>,
 ) -> Result<(), String> {
     std::fs::create_dir_all(&c.out).map_err(|e| e.to_string())?;
     let ckpt = format!("{}/bullet_ckpt", c.out);
@@ -471,9 +493,12 @@ fn train_with<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
     }
     let mut valf = Tdat::open(&c.val)?;
     let mut val = trainer::load_val(&mut valf, c.val_rows)?;
+    rewrite_val_rows(&mut val, c.threads, c.result_weight, teacher.as_deref(), c.teacher_weight);
     if let Some(rw) = c.result_weight {
-        val = val.into_iter().map(|r| rw_val_row(r, rw)).collect();
         println!("[result-weight] {rw:?} by NNUE bucket (val MSE measured on run target)");
+    }
+    if teacher.is_some() && c.teacher_weight > 0.0 {
+        println!("[distill-val] blended val/probe targets with teacher (weight {:.3}) so LAWS C15 tracks distillation target", c.teacher_weight);
     }
     let sb = c.eval_every.max(1);
     let total_sb = (c.steps + sb - 1) / sb;
@@ -538,10 +563,11 @@ fn train_with<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
             drops = it.next().and_then(|s| s.parse().ok()).unwrap_or(0);
         }
     }
-    let probe = {
+    let mut probe = {
         let mut t = Tdat::open(&c.data)?;
         trainer::load_val(&mut t, c.val_rows.min(16384))?
     };
+    rewrite_val_rows(&mut probe, threads, c.result_weight, teacher.as_deref(), c.teacher_weight);
     let init_mse = tnn5_train::evaluate(&base, &val, threads).mse;
     println!("[init] TNN5 {} val mse {init_mse:.6}", base.arch.name());
     train(&mut opt, schedule, loader, |_, _, _| {}, move |o, step| {
