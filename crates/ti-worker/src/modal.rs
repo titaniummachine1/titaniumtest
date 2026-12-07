@@ -10,7 +10,7 @@
 use std::process::{Command, ExitCode, Stdio};
 
 const VOLUME: &str = "ti-data";
-const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/modal/ti_modal.py");
+const SCRIPT: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../modal/ti_modal.py");
 /// Worst-case $/h of one container (A10G GPU ~$1.10 + 8 vCPU + 16 GiB). The 2026-10-31 bench ran far below this.
 const RATE_USD_H: f64 = 1.6;
 
@@ -98,7 +98,7 @@ pub fn run_modal(args: &[String]) -> ExitCode {
             println!("[launch] tag {tag}  hub {}  timeout {tmin} min  worst case ${worst:.2}", hub_sha());
             let ts = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
             let row = format!("{{\"ts\":{ts},\"tag\":{},\"hub\":\"{}\",\"timeout_min\":{tmin},\"worst_usd\":{worst:.2},\"args\":{}}}\n", crate::json_str(&tag), hub_sha(), crate::json_str(&run_args));
-            let log = concat!(env!("CARGO_MANIFEST_DIR"), "/docs/MODAL_RUNS.jsonl");
+            let log = "C:/gitProjects/titanium-ataxx/docs/MODAL_RUNS.jsonl";
             let _ = std::fs::OpenOptions::new().create(true).append(true).open(log).and_then(|mut fh| std::io::Write::write_all(&mut fh, row.as_bytes()));
             let tmin_s = tmin.to_string();
             let mut base = vec!["run"];

@@ -17,7 +17,7 @@ import os
 
 import modal
 
-HUB_REPO = r"C:\gitProjects\titaniumtest"
+HUB_REPO = r"C:\gitProjects\hub-tsn4"
 ENGINE = r"C:\gitProjects\mainpromo-ataxx"  # D1520: back to main 33d6ea1 (the committed hub compiles against it); engine crate the hub is patched to locally (see .cargo/config.toml)
 SNAP_ROOT = r"C:\gitProjects\logs\ti_snap"
 PATCH = '[patch."https://github.com/titaniummachine1/titanium-ataxx"]\ntitanium = { path = "/src/engine/crates/titanium" }\n'

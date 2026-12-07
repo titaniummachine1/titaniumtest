@@ -138,8 +138,13 @@ fn go(args: &[String]) -> Result<(), String> {
         eprintln!("dry run: package consistent, nothing sent");
         return Ok(());
     }
-    let email = flag(args, "--email").unwrap_or_else(|| read_line("Botzone login (email): "));
-    let password = read_hidden("Botzone password (hidden): ");
+    let email = flag(args, "--email")
+        .or_else(|| std::env::var("TI_BOTZONE_EMAIL").ok().filter(|s| !s.is_empty()))
+        .unwrap_or_else(|| read_line("Botzone login (email): "));
+    let password = std::env::var("TI_BOTZONE_PASSWORD")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| read_hidden("Botzone password (hidden): "));
     if email.is_empty() || password.is_empty() {
         return Err("login and password are required".into());
     }
