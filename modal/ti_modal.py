@@ -90,6 +90,7 @@ image = (
         BUILD,
         "rm -rf /src/hub/crates /src/hub/target/release/ti* /src/hub/target/release/deps/ti* /src/hub/target/release/.fingerprint/ti*",
     )
+    .add_local_file(HUB + r"\tools\hub_hash.rs", "/src/hub/tools/hub_hash.rs", copy=True)
     .add_local_dir(HUB + r"\crates", "/src/hub/crates", copy=True)
     .run_commands(BUILD + " && cp target/release/ti-worker /usr/local/bin/ti-cuda" + " && " + BUILD_CPU + " && cp target-cpu/release/ti-worker /usr/local/bin/ti")
 )
