@@ -155,7 +155,7 @@ pub fn default_book(root: &Path) -> PathBuf {
             roots.push(PathBuf::from(w));
         }
     }
-    for name in ["data/nnue/book50k_std5k.txt", "data/nnue/book50k_std.txt"] {
+    for name in ["data/nnue/book2400_eq.txt", "data/nnue/book50k_std5k.txt", "data/nnue/book50k_std.txt"] {
         if let Some(p) = roots.iter().map(|r| r.join(name)).find(|p| p.exists()) {
             return p;
         }
@@ -545,12 +545,12 @@ fn gate(args: &[String]) -> Result<ExitCode, String> {
         return Err(format!("--kind {kind} not valid here; use one of {}", allowed.join("|")));
     }
     // D552: an unknown flag (e.g. --ms 100) used to be ignored silently and the gate ran at the 5k-node default
-    const VALUE_FLAGS: [&str; 15] = [
-        "--net-test", "--net-base", "--kind", "--nodes", "--time-ms", "--book", "--ref", "--test", "--base", "--test-args", "--base-args", "--book0", "--elo1",
+    const VALUE_FLAGS: [&str; 16] = [
+        "--net-test", "--net-base", "--kind", "--nodes", "--time-ms", "--book", "--ref", "--test", "--base", "--test-args", "--base-args", "--book0", "--book-seed", "--elo1",
         "--max-games", "--threads",
     ];
     // D595: --non-main-ab = stacking A/B (base = main + accepted knobs on the same commit); never reported as "vs main"
-    const BOOL_FLAGS: [&str; 3] = ["--allow-busy", "--non-main-ab", "--no-auto-policy"];
+    const BOOL_FLAGS: [&str; 5] = ["--allow-busy", "--non-main-ab", "--no-auto-policy", "--book-shuffle", "--no-book-shuffle"];
     let mut i = 0;
     while i < args.len() {
         let a = args[i].as_str();
@@ -687,6 +687,19 @@ fn gate(args: &[String]) -> Result<ExitCode, String> {
             sprt.extend([flag.to_string(), v]);
         }
     }
+    let book0_val: u64 = arg(args, "--book0").and_then(|s| s.parse().ok()).unwrap_or(0);
+    let no_shuffle = args.iter().any(|a| a == "--no-book-shuffle");
+    let want_shuffle = !no_shuffle && (book0_val == 0 || args.iter().any(|a| a == "--book-shuffle") || arg(args, "--book-seed").is_some());
+    let book_seed = if want_shuffle {
+        Some(arg(args, "--book-seed").and_then(|s| s.parse().ok()).unwrap_or_else(crate::book::fresh_seed))
+    } else {
+        None
+    };
+    if let Some(s) = book_seed {
+        sprt.extend(["--book-seed".into(), s.to_string()]);
+    } else if no_shuffle {
+        sprt.push("--no-book-shuffle".into());
+    }
     let (bench_t, bench_b) = bench_pair(&test, &base);
     println!("gate {run_id}\n  test: {} [{}] net {}\n  base: {} [{}] net {}\n  limit {limit}, book {} [{}], kind {kind}\n  speed (fixed workload): test {} nps, base {} nps, change {}", test.label, test.commit, test.net, base.label, base.commit, base.net, fwd(&book), hash::file_label(&fwd(&book)), bench_t, bench_b, pct(bench_t, bench_b));
     crate::run_sprt_cli(&sprt);
@@ -742,10 +755,11 @@ fn gate(args: &[String]) -> Result<ExitCode, String> {
     let test_args = arg(args, "--test-args").unwrap_or_default();
     let test_files = crate::repro::file_args_label(&format!("x {test_args}"), Some(&root));
     let rec = format!(
-        "{},\"test_args\":{},\"test_files\":{}}}",
+        "{},\"test_args\":{},\"test_files\":{},\"book_seed\":{}}}",
         rec.trim_end_matches('}'),
         crate::json_str(&test_args),
-        crate::json_str(test_files.trim())
+        crate::json_str(test_files.trim()),
+        book_seed.map_or_else(|| "null".to_string(), |s| s.to_string())
     );
     fs::write(&rec_path, format!("{old}{rec}\n")).map_err(|e| e.to_string())?;
     // local annotated tag on the tested commit: `git tag -l "gate/*" -n9` lists what was gated against what

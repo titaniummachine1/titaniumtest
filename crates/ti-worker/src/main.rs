@@ -278,6 +278,13 @@ enum TiCommand {
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         args: Vec<String>,
     },
+    /// Generate a balanced, D4-unique opening book evaluated under main
+    #[command(name = "bookgen")]
+    Bookgen {
+        /// Passthrough args (parsed by the subcommand itself)
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
 }
 
 /// Guard: `--help`/`-h` anywhere in a subcommand's trailing args prints that
@@ -387,6 +394,7 @@ fn main() -> ExitCode {
         TiCommand::Bookprune { args } => arm!(&args, "bookprune", games::run_bookprune(&args)),
         TiCommand::Pool { args } => arm!(&args, "pool", games::run_pool(&args)),
         TiCommand::Harvest { args } => arm!(&args, "harvest", games::run_harvest(&args)),
+        TiCommand::Bookgen { args } => arm!(&args, "bookgen", book::run_bookgen(&args)),
     }
 }
 
@@ -971,7 +979,7 @@ fn autotune_threads() -> usize {
 /// - `--hyperthread` / `--autotune` runs the hill-climbing throughput probe into the SMT range.
 /// - Otherwise defaults safely to physical cores (`(logical / 2).max(1)`) so hyperthreading is never
 ///   used unless explicitly requested.
-fn resolve_threads(args: &[String]) -> usize {
+pub(crate) fn resolve_threads(args: &[String]) -> usize {
     if let Some(t) = flag_u64(args, "--threads") {
         return t.max(1) as usize;
     }
@@ -989,14 +997,14 @@ fn resolve_threads(args: &[String]) -> usize {
 // UAI External Engine Process Driver
 // ============================================================================
 
-struct UaiEngine {
+pub(crate) struct UaiEngine {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
 
 impl UaiEngine {
-    fn spawn(cmd_line: &str) -> Result<Self, String> {
+    pub(crate) fn spawn(cmd_line: &str) -> Result<Self, String> {
         let parts: Vec<&str> = cmd_line.split_whitespace().collect();
         assert!(!parts.is_empty(), "UaiEngine::spawn: empty command");
         let mut command = Command::new(parts[0]);
@@ -1052,14 +1060,14 @@ impl UaiEngine {
         }
     }
 
-    fn new_game(&mut self) -> Result<(), String> {
+    pub(crate) fn new_game(&mut self) -> Result<(), String> {
         self.send("uainewgame")?;
         self.send("isready")?;
         self.wait_for("readyok")?;
         Ok(())
     }
 
-    fn search_move(
+    pub(crate) fn search_move(
         &mut self,
         b: &Board,
         time_ms: Option<u64>,
@@ -1605,6 +1613,18 @@ fn run_sprt_cli(args: &[String]) -> ExitCode {
         }
     };
     let book0 = flag_u64(args, "--book0").unwrap_or(0) as usize;
+    let no_shuffle = has_flag(args, "--no-book-shuffle");
+    let want_shuffle = !no_shuffle && (book0 == 0 || has_flag(args, "--book-shuffle") || flag_u64(args, "--book-seed").is_some());
+    let book_seed: Option<u64> = if want_shuffle {
+        Some(flag_u64(args, "--book-seed").unwrap_or_else(book::fresh_seed))
+    } else {
+        None
+    };
+    let book_order: Vec<usize> = match book_seed {
+        Some(s) => book::shuffled_order(book_boards.len(), s),
+        None => (0..book_boards.len()).collect(),
+    };
+    let seed_note = book_seed.map(|s| format!(" seed={s}")).unwrap_or_default();
     // provenance (D242): a candidate net under test must carry a `.prov` from `ti train export`; a net the baseline also
     // runs (speed / search gates) is not under test and needs none
     let base_nets: Vec<String> = prov::nets_of(&base_spec).iter().map(|n| hash::file_label(n)).collect();
@@ -1651,7 +1671,7 @@ fn run_sprt_cli(args: &[String]) -> ExitCode {
     let prov_note = format!("{prov_note}{repro_note}");
     let non_main_note = if non_main_ab { " | NON-MAIN-AB (not a promotion gate vs main)" } else { " | VS_MAIN_CHAMPION" };
     let header = format!(
-        "# ti sprt | candidate {} [{}] | baseline {} [{} commit={} net={}] | book {} [{}] @{} | rules {} | nodes {:?} cand_ms {:?} base_ms {:?} | elo0 {} elo1 {} | hub {}{prov_note}{non_main_note}",
+        "# ti sprt | candidate {} [{}] | baseline {} [{} commit={} net={}] | book {} [{}] @{}{seed_note} | rules {} | nodes {:?} cand_ms {:?} base_ms {:?} | elo0 {} elo1 {} | hub {}{prov_note}{non_main_note}",
         cand_spec,
         engine_label(&cand_spec),
         base_spec,
@@ -1687,7 +1707,7 @@ fn run_sprt_cli(args: &[String]) -> ExitCode {
          Baseline  : {base_spec} (time_ms={base_time_ms:?}, reset_every_move={base_reset_every_move})\n\
          Limits    : nodes={nodes:?}, threads={threads}\n\
          SPRT      : elo0={elo0:.1}, elo1={elo1:.1} (alpha=0.05, beta=0.05, bounds [-2.94, +2.94])\n\
-         Book      : {} positions (max {max_pairs} pairs = {} games)\n",
+         Book      : {} positions (max {max_pairs} pairs = {} games{seed_note})\n",
         book_boards.len(),
         max_pairs * 2
     );
@@ -1711,6 +1731,7 @@ fn run_sprt_cli(args: &[String]) -> ExitCode {
             let cand_spec = &cand_spec;
             let base_spec = &base_spec;
             let book_boards = &book_boards;
+            let book_order = &book_order;
             let next_pair = &next_pair;
             let stop_flag = &stop_flag;
             let tally = &tally;
@@ -1742,7 +1763,7 @@ fn run_sprt_cli(args: &[String]) -> ExitCode {
                     if pair_idx >= max_pairs {
                         break;
                     }
-                    let book_idx = (book0 + pair_idx) % book_boards.len();
+                    let book_idx = book_order[(book0 + pair_idx) % book_order.len()];
                     let board = &book_boards[book_idx];
                     let (mut mv1, mut mv2) = (Vec::new(), Vec::new());
                     let (g1, b1, w1, p1) = play_single_game(
@@ -1837,7 +1858,8 @@ fn run_sprt_cli(args: &[String]) -> ExitCode {
     let st = final_tally.compute(elo0, elo1, 0.05, 0.05);
     let stop_note = stopped_by.lock().unwrap().clone().map(|f| format!(" STOPPED by {f} (finished pairs kept)")).unwrap_or_default();
     if !stop_note.is_empty() {
-        println!("\n>>> gate stopped on request:{stop_note}; extend later with --book0 {} (every book line before it was started) <<<", book0 + next_pair.load(Ordering::Relaxed).min(max_pairs));
+        let extend_seed = book_seed.map(|s| format!(" --book-seed {s}")).unwrap_or_default();
+        println!("\n>>> gate stopped on request:{stop_note}; extend later with --book0 {}{extend_seed} (every book line before it was started) <<<", book0 + next_pair.load(Ordering::Relaxed).min(max_pairs));
     }
     repro::log_run(
         engine_root.as_deref(),
