@@ -826,14 +826,33 @@ pub fn export_tnn5(args: &[String]) -> Result<(), String> {
     let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4);
     let rw: Option<crate::targets::Rw> =
         crate::targets::parse_rw(f("--result-weight-phase"), f("--result-weight-buckets"))?;
-    let val = {
-        let mut vf = Tdat::open(&val_stem)?;
-        let v = crate::trainer::load_val(&mut vf, val_rows)?;
-        match rw {
-            Some(w) => v.into_iter().map(|r| crate::targets::rw_val_row(r, w)).collect(),
-            None => v,
-        }
+    let tw = crate::flag_f64(args, "--teacher-weight").unwrap_or(0.0) as f32;
+    let teacher_tnn5: Option<Tnn5Net> = match f("--teacher") {
+        Some(tp) if tw > 0.0 => Some(Tnn5Net::from_bytes(&std::fs::read(&tp).map_err(|e| format!("{tp}: {e}"))?)?),
+        _ => None,
     };
+    let mut val = {
+        let mut vf = Tdat::open(&val_stem)?;
+        crate::trainer::load_val(&mut vf, val_rows)?
+    };
+    if rw.is_some() || teacher_tnn5.is_some() {
+        let part = (val.len() / threads.max(1)).max(1);
+        let t_ref = teacher_tnn5.as_ref();
+        std::thread::scope(|s| {
+            for ch in val.chunks_mut(part) {
+                s.spawn(move || {
+                    for r in ch {
+                        let ty = if r.cp.abs() < crate::targets::MATE - crate::targets::MATE_BOUND_PLIES {
+                            t_ref.map(|tn| tn.forward_y(&mapper::board_of(r, 0)))
+                        } else {
+                            None
+                        };
+                        *r = crate::targets::val_target_row(*r, rw, ty, tw);
+                    }
+                });
+            }
+        });
+    }
     let v_src = evaluate(&net, &val, threads).mse;
     match &rec {
         Some(e) if (v_src - e.val).abs() > 2e-6 => {
