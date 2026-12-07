@@ -33,15 +33,15 @@ pub struct Standard {
     pub source: String,
 }
 
-/// Read the standard from origin/main (`data/STANDARD.txt`); built-in defaults (D787 / D930) while main has none.
+/// Read the standard from origin/main (`data/STANDARD.txt`); built-in defaults (D1439 15k) when no checkout exists.
 pub fn standard() -> Standard {
     let mut st = Standard {
-        nodes: 5000,
+        nodes: 15000,
         tt_bits: 22,
         policy_pat: "k3c".into(),
         policy_ring: false,
         policy_see: "none".into(),
-        source: "built-in defaults: origin/main has no data/STANDARD.txt yet".into(),
+        source: "built-in defaults (D1439 15k): origin/main checkout unavailable".into(),
     };
     let txt = Command::new("git")
         .args(["show", "origin/main:data/STANDARD.txt"])

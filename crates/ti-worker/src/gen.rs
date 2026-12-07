@@ -176,6 +176,8 @@ struct Counters {
     armd_poison: AtomicU64,
     /// too-easy skips (forced wins; proof territory, never trained on)
     armd_skipped: AtomicU64,
+    /// certified ProvenMate rows saved to `<stem>.tiproof.tdat`
+    armd_proven_saved: AtomicU64,
     /// armD label nodes spent in total (canary: compare vs ~2,638/row reference)
     armd_nodes: AtomicU64,
     /// unlabeled plies (opening book skip + R0 tail fast playout): best_bin filler
@@ -270,8 +272,54 @@ pub(crate) fn default_gen_seed() -> u64 {
     crate::dag::splitmix(nanos ^ pid.rotate_left(32) ^ 0x243F_6A88_85A3_08D3)
 }
 
-/// Run one cold `armD` label on `b` at `ply`, updating shared counters & optional `--label-dump`,
-/// and return `(lab, encoded_best_score_or_NO_SCORE)`.
+/// Build a certified 48B `.tdat` record for a solver-proven mate position (`LabelUse::ProvenMate`).
+/// `occ0`/`occ1` stay absolute `(black, white)` with `stm = b.turn` to match `games-tdat` and `mapper::board_of`.
+pub(crate) fn proven_mate_rec(b: &Board, score: i32) -> crate::data::Rec {
+    crate::data::Rec {
+        occ0: b.occ[0],
+        occ1: b.occ[1],
+        outcome: if score > 0 { 1.0 } else { 0.0 },
+        cp: score as f32,
+        wsum: 1.0,
+        p3: 0.0,
+        cp5k: score as f32,
+        zx: 0,
+        stm: b.turn,
+        teacher_kind: 2,
+        proof_kind: 6,
+        relabel_src: 6,
+        ti_clash: 0,
+    }
+}
+
+struct ProofOut {
+    path: String,
+    w: Option<std::io::BufWriter<File>>,
+}
+
+impl ProofOut {
+    fn new(path: String) -> Self {
+        Self { path, w: None }
+    }
+
+    fn write_mate(&mut self, b: &Board, score: i32) -> std::io::Result<()> {
+        if self.w.is_none() {
+            self.w = Some(std::io::BufWriter::new(File::create(&self.path)?));
+        }
+        let rec = proven_mate_rec(b, score);
+        self.w.as_mut().unwrap().write_all(&rec.to_bytes())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(w) = &mut self.w {
+            w.flush()?;
+        }
+        Ok(())
+    }
+}
+
+/// Run one cold `armD` label on `b` at `ply`, updating shared counters, optional `--label-dump`,
+/// and optional `<stem>.tiproof.tdat`, returning `(lab, encoded_best_score_or_NO_SCORE)`.
 fn run_armd_label(
     label_searcher: &mut Searcher,
     nn: &Nnue,
@@ -280,6 +328,7 @@ fn run_armd_label(
     game: u32,
     cnt: &Counters,
     label_dump: Option<&Mutex<std::io::BufWriter<std::fs::File>>>,
+    proof_out: Option<&Mutex<ProofOut>>,
 ) -> (crate::armlabel::ArmDLabel, i16) {
     let lab = crate::armlabel::label_position_ply(label_searcher, nn, b.occ[0], b.occ[1], b.turn, ply);
     cnt.armd_labels.fetch_add(1, Ordering::Relaxed);
@@ -290,7 +339,16 @@ fn run_armd_label(
     }
     let use_s = match lab.use_ {
         crate::armlabel::LabelUse::Keep => "keep",
-        crate::armlabel::LabelUse::ProvenMate => { cnt.armd_skipped.fetch_add(1, Ordering::Relaxed); "mate:proven" }
+        crate::armlabel::LabelUse::ProvenMate => {
+            cnt.armd_skipped.fetch_add(1, Ordering::Relaxed);
+            if let Some(po) = proof_out {
+                match po.lock().unwrap().write_mate(b, lab.score) {
+                    Ok(()) => { cnt.armd_proven_saved.fetch_add(1, Ordering::Relaxed); }
+                    Err(e) => eprintln!("gen: warning: failed to write tiproof: {e}"),
+                }
+            }
+            "mate:proven"
+        }
         crate::armlabel::LabelUse::DropPoison => { cnt.armd_poison.fetch_add(1, Ordering::Relaxed); "drop:poison" }
         crate::armlabel::LabelUse::SkipTooEasy => { cnt.armd_skipped.fetch_add(1, Ordering::Relaxed); "skip:too-easy" }
     };
@@ -643,6 +701,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     let done = AtomicU32::new(0);
     let worker_id = AtomicU32::new(0);
     let cnt = Counters::default();
+    let proof_out = use_armd.then(|| Mutex::new(ProofOut::new(format!("{stem}.tiproof.tdat"))));
     let seen_openings = SeenOpenings::new(64, 4_000_000);
     let err: Mutex<Option<String>> = Mutex::new(None);
     let t0 = std::time::Instant::now();
@@ -781,7 +840,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                                     played.push(mv);
                                     plies_bin.push((titanium::ttcodec::move_code(mv), crate::gamedata::NO_SCORE));
                                     if use_armd && seen_openings.claim(crate::gamedata::d4_key(wb_step.occ[0], wb_step.occ[1], wb_step.turn)) {
-                                        let (lab, ts) = run_armd_label(&mut label_searcher, nn, &wb_step, pi as u32, game, &cnt, label_dump.as_ref());
+                                        let (lab, ts) = run_armd_label(&mut label_searcher, nn, &wb_step, pi as u32, game, &cnt, label_dump.as_ref(), proof_out.as_ref());
                                         if ts == crate::gamedata::NO_SCORE {
                                             best_bin.push((0u16, crate::gamedata::NO_SCORE));
                                             cnt.unlabeled_plies.fetch_add(1, Ordering::Relaxed);
@@ -838,7 +897,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                             let mut lab_ts: i16 = crate::gamedata::NO_SCORE;
                             let first: titanium::search::SearchResult;
                             if use_armd && !unlabeled {
-                                let (lab, ts) = run_armd_label(&mut label_searcher, nn, &b, ply as u32, game, &cnt, label_dump.as_ref());
+                                let (lab, ts) = run_armd_label(&mut label_searcher, nn, &b, ply as u32, game, &cnt, label_dump.as_ref(), proof_out.as_ref());
                                 lab_best = lab.best;
                                 lab_ts = ts;
                                 // R0 tail trigger (counsel D3): two consecutive labeled R0 plies with
@@ -870,7 +929,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                                 }
                             } else {
                                 if use_armd && !tail && seen_openings.claim(crate::gamedata::d4_key(b.occ[0], b.occ[1], b.turn)) {
-                                    let (lab, ts) = run_armd_label(&mut label_searcher, nn, &b, ply as u32, game, &cnt, label_dump.as_ref());
+                                    let (lab, ts) = run_armd_label(&mut label_searcher, nn, &b, ply as u32, game, &cnt, label_dump.as_ref(), proof_out.as_ref());
                                     lab_best = lab.best;
                                     lab_ts = ts;
                                 }
@@ -1031,6 +1090,12 @@ pub fn run_gen(args: &[String]) -> ExitCode {
             });
         }
     });
+    if let Some(po) = &proof_out {
+        if let Err(e) = po.lock().unwrap().flush() {
+            eprintln!("gen: FAILED flushing tiproof: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     if let Some(e) = err.lock().unwrap().take() {
         eprintln!("gen: FAILED: {e}");
         return ExitCode::FAILURE;
@@ -1058,7 +1123,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
         let mut reasons: Vec<(String, u64)> = cnt.armd_reasons.lock().unwrap().iter().map(|(k, v)| (k.to_string(), *v)).collect();
         reasons.sort_by(|a, b| b.1.cmp(&a.1));
         let rs: Vec<String> = reasons.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        eprintln!("gen: armD labels {} (mean {:.0} nodes/ply, poison-dropped {}, too-easy-skipped {}) | reasons: {}", n, g(&cnt.armd_nodes) as f64 / n as f64, g(&cnt.armd_poison), g(&cnt.armd_skipped), rs.join(" "));
+        eprintln!("gen: armD labels {} (mean {:.0} nodes/ply, poison-dropped {}, too-easy-skipped {}, proven-saved {}) | reasons: {}", n, g(&cnt.armd_nodes) as f64 / n as f64, g(&cnt.armd_poison), g(&cnt.armd_skipped), g(&cnt.armd_proven_saved), rs.join(" "));
         eprintln!("gen: unlabeled plies {} (opening skip + R0 tail); tail games {}, tail flips {}", g(&cnt.unlabeled_plies), g(&cnt.tail_games), g(&cnt.tail_flip));
         eprintln!("gen: opening walk {} kept, {} rerolled (|d2|>250cp or terminal at ply k)", g(&cnt.walk_games), g(&cnt.walk_rerolls));
     }
@@ -1271,5 +1336,27 @@ mod fixed_budget_gating_tests {
     #[test]
     fn default_gen_seed_is_nonzero() {
         assert_ne!(super::default_gen_seed(), 0);
+    }
+
+    #[test]
+    fn proven_mate_rec_keeps_absolute_occ_and_flags() {
+        let mut b = titanium::Board::start();
+        b = b.make(titanium::Move { from: 0, to: 1 });
+        assert_eq!(b.turn, 1);
+        let r = super::proven_mate_rec(&b, 199_995);
+        assert_eq!(r.occ0, b.occ[0]);
+        assert_eq!(r.occ1, b.occ[1]);
+        assert_eq!(r.stm, 1);
+        assert_eq!(r.outcome, 1.0);
+        assert_eq!(r.cp, 199_995.0);
+        assert_eq!(r.proof_kind, 6);
+        assert_eq!(r.relabel_src, 6);
+        assert_eq!(r.teacher_kind, 2);
+        let back = crate::mapper::board_of(&r, 0);
+        assert_eq!(back.occ, b.occ);
+        assert_eq!(back.turn, b.turn);
+        let r_loss = super::proven_mate_rec(&b, -199_994);
+        assert_eq!(r_loss.outcome, 0.0);
+        assert!(crate::genguard::standard().nodes >= 15000);
     }
 }
