@@ -221,8 +221,13 @@ fn run_train_inner(args: &[String]) -> Result<(), String> {
     let d4 = !crate::has_flag(args, "--no-d4");
     let d4_rand = crate::has_flag(args, "--d4-rand");
     let holdout = crate::flag_u64(args, "--holdout-mode").map(|v| v as usize);
-    let d4_all = d4 && !d4_rand && holdout.is_none();
-    if crate::has_flag(args, "--d4-all") && !d4_all {
+    let arch_arg = f("--arch");
+    let force_d4_all = crate::has_flag(args, "--d4-all");
+    // TNN5 (`--arch t5*`) is natively D4-invariant (0.0% D4 spread), so 1x BlockPerm without replacement
+    // covers every board once per epoch without 8x duplicate D4 rows unless `--d4-all` is explicitly requested.
+    let d4_invariant_arch = arch_arg.is_some();
+    let d4_all = d4 && !d4_rand && holdout.is_none() && (!d4_invariant_arch || force_d4_all);
+    if force_d4_all && (!d4 || d4_rand || holdout.is_some()) {
         return Err("--d4-all expands all 8 D4 orientations and conflicts with --no-d4 / --d4-rand / --holdout-mode".into());
     }
     let exp = f("--experiment");

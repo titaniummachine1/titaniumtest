@@ -115,10 +115,11 @@ def sh(cmd):
     return r.returncode
 
 
-# GPU fallback list (D1632): L4 is cheapest per position for --opt muon (~990k pos/s @ $0.96/h = $0.27/1B),
-# A10G is #2 (~1.01M pos/s @ $1.26/h = $0.35/1B). T4 is excluded (~497k pos/s = $0.42/1B, 2x slower & +55% cost).
-# Memory: the whole training .tdat (~2.88 GB) lives in RAM (`--ram`), 16 GiB is plenty.
-@app.function(gpu=["A10G", "L4"], cpu=CPU, memory=16384, timeout=6 * 3600, volumes={"/vol": vol})
+# GPU selection: override via TI_MODAL_GPU (comma-separated fallback or single GPU); default puts L4 first (LAWS D19).
+GPU_RAW = [g.strip() for g in os.environ.get("TI_MODAL_GPU", "L4,A10G").split(",") if g.strip()]
+GPU = GPU_RAW[0] if len(GPU_RAW) == 1 else GPU_RAW
+# Memory: the whole training .tdat (~2.0-2.9 GB) lives in RAM (`--ram`), 16 GiB is plenty.
+@app.function(gpu=GPU, cpu=CPU, memory=16384, timeout=6 * 3600, volumes={"/vol": vol})
 def run(tag: str, args: str, timeout_min: int = 30) -> int:
     """Run `ti <args>` under a hard `timeout`; outputs belong in /vol/runs/<tag> (the caller puts --out there)."""
     sh("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader; nproc")

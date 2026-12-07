@@ -360,8 +360,10 @@ pub fn run(arch: Tnn5Arch, c: GpuCfg) -> Result<(), String> {
     }
     if c.d4_all {
         println!("[d4-all] FULL 8x SCRAMBLED D4 QUEUE (TNN5 {})", arch.name());
+    } else if c.d4 && c.holdout.is_none() {
+        println!("[d4-invariant] 1x BlockPerm pass without replacement (TNN5 {} is D4-invariant; skipping redundant 8x D4 duplicates)", arch.name());
     }
-    let (mapper, defn) = build(arch, c.d4 && !c.d4_all, c.holdout, c.wsum_clip, c.proof_blend, c.result_weight, c.loss_weight);
+    let (mapper, defn) = build(arch, c.holdout.is_some() && c.d4, c.holdout, c.wsum_clip, c.proof_blend, c.result_weight, c.loss_weight);
     let mut weights = ModelWeights::new(&defn, c.seed);
     load_into(&mut weights, &base);
     if let Some((muon_lr, mom)) = c.muon {
@@ -454,7 +456,14 @@ fn train_with<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
         track_grad_norms: false,
     };
     let ram = if c.ram { Some(Arc::new(Tdat::open_ram(&c.data)?)) } else { None };
-    let loader = ReadMapLoader::new(TdatReader::new(c.data.clone(), c.seed, ram, c.d4_all), mapper, c.threads.min(255) as u8);
+    let reader = if c.d4_all {
+        TdatReader::new(c.data.clone(), c.seed, ram, true)
+    } else if c.d4 && c.holdout.is_none() {
+        TdatReader::new_perm(c.data.clone(), c.seed, ram)
+    } else {
+        TdatReader::new(c.data.clone(), c.seed, ram, false)
+    };
+    let loader = ReadMapLoader::new(reader, mapper, c.threads.min(255) as u8);
     let (out, threads, ema_d, guard, holdout) = (c.out.clone(), c.threads, c.ema, c.guard, c.holdout);
     let (patience, min_delta) = (c.patience, c.min_delta);
     let (plateau, lr_factor, max_drops) = (c.plateau, c.lr_factor, c.max_drops);

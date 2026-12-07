@@ -33,11 +33,17 @@ pub struct TdatReader {
     ram: Option<std::sync::Arc<Tdat>>,
     /// D1630 (`--d4-all`): expand each sampled board into all 8 D4 orientations and scramble across batches
     d4_all: bool,
+    /// Shuffle full-dataset 1024-row blocks without replacement once per epoch (no 8x expansion).
+    block_perm: bool,
 }
 
 impl TdatReader {
     pub fn new(path: String, seed: u64, ram: Option<std::sync::Arc<Tdat>>, d4_all: bool) -> Self {
-        Self { path, seed, ram, d4_all }
+        Self { path, seed, ram, d4_all, block_perm: d4_all }
+    }
+
+    pub fn new_perm(path: String, seed: u64, ram: Option<std::sync::Arc<Tdat>>) -> Self {
+        Self { path, seed, ram, d4_all: false, block_perm: true }
     }
 }
 
@@ -56,8 +62,14 @@ impl DataReader<Rec> for TdatReader {
             s
         };
         let mut raw: Vec<Rec> = Vec::with_capacity(if self.d4_all { 64 * BLOCK } else { 0 });
-        let mut buf: Vec<Rec> = Vec::with_capacity(if self.d4_all { 64 * BLOCK * mapper::MODES } else { 128 * BLOCK });
-        let mut perm = if self.d4_all {
+        let mut buf: Vec<Rec> = Vec::with_capacity(if self.d4_all {
+            64 * BLOCK * mapper::MODES
+        } else if self.block_perm {
+            64 * BLOCK
+        } else {
+            128 * BLOCK
+        });
+        let mut perm = if self.block_perm {
             let mut p = mapper::BlockPerm::new(nblk, &mut next);
             if nblk > 0 {
                 p.advance((skip_count / BLOCK) % nblk, &mut next);
@@ -68,12 +80,23 @@ impl DataReader<Rec> for TdatReader {
         };
         loop {
             if let Some(p) = perm.as_mut() {
-                raw.clear();
-                for _ in 0..64 {
-                    let b = p.next_block(&mut next);
-                    t.read_block(b * BLOCK, BLOCK, &mut raw).expect("read block");
+                if self.d4_all {
+                    raw.clear();
+                    for _ in 0..64 {
+                        let b = p.next_block(&mut next);
+                        t.read_block(b * BLOCK, BLOCK, &mut raw).expect("read block");
+                    }
+                    mapper::expand_and_scramble_d4(&raw, &mut buf, &mut next);
+                } else {
+                    buf.clear();
+                    for _ in 0..64 {
+                        let b = p.next_block(&mut next);
+                        t.read_block(b * BLOCK, BLOCK, &mut buf).expect("read block");
+                    }
+                    for i in (1..buf.len()).rev() {
+                        buf.swap(i, (next() % (i as u64 + 1)) as usize);
+                    }
                 }
-                mapper::expand_and_scramble_d4(&raw, &mut buf, &mut next);
             } else {
                 buf.clear();
                 for _ in 0..128 {
@@ -358,7 +381,7 @@ fn train_with<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(mut opt: 
         track_grad_norms: false,
     };
     let ram = if c.ram { Some(std::sync::Arc::new(Tdat::open_ram(&c.data)?)) } else { None };
-    let loader = ReadMapLoader::new(TdatReader { path: c.data.clone(), seed: c.seed, ram, d4_all: c.d4_all }, mapper, c.threads.min(255) as u8);
+    let loader = ReadMapLoader::new(TdatReader::new(c.data.clone(), c.seed, ram, c.d4_all), mapper, c.threads.min(255) as u8);
     let (out, threads, ema_d, guard, holdout) = (c.out.clone(), c.threads, c.ema, c.guard, c.holdout);
     let (patience, min_delta) = (c.patience, c.min_delta);
     let (plateau, lr_factor, max_drops) = (c.plateau, c.lr_factor, c.max_drops);
