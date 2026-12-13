@@ -120,6 +120,8 @@ fn build_t5a(
 
 fn build_t5b(
     w: usize,
+    pair: bool,
+    gk: usize,
     d4: bool,
     holdout: Option<usize>,
     wsum_clip: f32,
@@ -138,7 +140,7 @@ fn build_t5b(
         .add_dense("wt", (1, 1))
         .add_sparse("db_us", (DELTA_BINS, 1), 1)
         .add_sparse("bk_db", (nb * DELTA_BINS, 1), 1)
-        .add_dense("glob", (GLOBAL_K, 1));
+        .add_dense("glob", (gk, 1));
 
     let mapper = ModelInputsMapper::build(&inputs, move |r: &Rec, step, ((((((pats, bk), target), wt), db_us), bk_db), glob)| {
         let mode = mode_for(d4, holdout, r, step.total_batches());
@@ -159,10 +161,17 @@ fn build_t5b(
         };
         target[0] = blend_teacher_prob(dt, ty, teacher_weight);
         wt[0] = row_weight(r, wsum_clip, lw);
-        let (dus, _, gv) = nnfeat::global_features(&b);
-        db_us[0] = dus as i32;
-        bk_db[0] = (bucket * DELTA_BINS + dus) as i32;
-        glob.copy_from_slice(&gv);
+        if pair {
+            let (dus, _, gv) = crate::globals30::global_features30(&b);
+            db_us[0] = dus as i32;
+            bk_db[0] = (bucket * DELTA_BINS + dus) as i32;
+            glob.copy_from_slice(&gv);
+        } else {
+            let (dus, _, gv) = nnfeat::global_features(&b);
+            db_us[0] = dus as i32;
+            bk_db[0] = (bucket * DELTA_BINS + dus) as i32;
+            glob.copy_from_slice(&gv);
+        }
     });
 
     let defn = ModelDefinition::build(&inputs, move |b, ((((((pats, bucket), target), wt), db_us), bk_db), glob)| {
@@ -171,19 +180,28 @@ fn build_t5b(
         let dwb = b.new_weights("dwb", (w, 1), InitSettings::Zeroed);
         let dtab = b.new_weights("dtab", (pdim, DELTA_BINS), InitSettings::Zeroed);
         let a1 = b.new_affine("l1", pdim, nb * T5B_L1);
-        let l1gw = b.new_weights("l1gw", (nb * T5B_L1, GLOBAL_K), InitSettings::Zeroed);
+        let l1gw = b.new_weights("l1gw", (nb * T5B_L1, gk), InitSettings::Zeroed);
         let filmg = b.new_weights("filmg", (T5B_L1, nb * DELTA_BINS), InitSettings::Zeroed);
         let filmb = b.new_weights("filmb", (T5B_L1, nb * DELTA_BINS), InitSettings::Zeroed);
-        let a2 = b.new_affine("l2", T5B_L1, nb * T5B_L2);
-        let ao = b.new_affine("out", T5B_L1 + T5B_L2, nb);
+        let l2_in_w = if pair { 2 * T5B_L1 } else { T5B_L1 };
+        let a2 = b.new_affine("l2", l2_in_w, nb * T5B_L2);
+        let ao = b.new_affine("out", if pair { 2 * (T5B_L1 + T5B_L2) } else { T5B_L1 + T5B_L2 }, nb);
 
         // 1 fused forward/backward kernel for BorderD4 gather + 5x5 D4DW5 conv + CReLU + region pool.
         let pooled = lutw.t5b_front(dw, dwb, pats);
         let p_in = (pooled + dtab.matmul(db_us)).crelu();
         let h1_raw = (a1.forward(p_in) + l1gw.matmul(glob)).select(bucket).crelu();
         let h1 = h1_raw + h1_raw * filmg.matmul(bk_db) + filmb.matmul(bk_db);
-        let h2 = a2.forward(h1.crelu()).select(bucket).crelu();
-        let y = ao.forward(h1.concat(h2)).select(bucket);
+        let y = if pair {
+            // p1 = [clamp(h1) || clamp(h1)^2]; p2 = [h2 || h2^2] (h2 already clamped).
+            let p1 = h1.crelu().concat(h1.screlu());
+            let h2 = a2.forward(p1).select(bucket).crelu();
+            let p2 = h2.concat(h2.screlu());
+            ao.forward(p1.concat(p2)).select(bucket)
+        } else {
+            let h2 = a2.forward(h1.crelu()).select(bucket).crelu();
+            ao.forward(h1.concat(h2)).select(bucket)
+        };
         let loss = (y.sigmoid().power_error(target, 2.5) * wt).reduce_sum_batch();
         (Some(loss), vec![("output".to_string(), y)])
     });
@@ -204,9 +222,10 @@ fn build(
 ) -> (ModelInputsMapper<Rec>, ModelDefinition) {
     match arch {
         Tnn5Arch::T5A => build_t5a(d4, holdout, wsum_clip, proof_blend, rw, lw, teacher, teacher_weight),
-        Tnn5Arch::T5B => build_t5b(T5B_WIDTH, d4, holdout, wsum_clip, proof_blend, rw, lw, teacher, teacher_weight),
-        Tnn5Arch::T5B32 => build_t5b(T5B32_WIDTH, d4, holdout, wsum_clip, proof_blend, rw, lw, teacher, teacher_weight),
-        Tnn5Arch::T5B64 => build_t5b(T5B64_WIDTH, d4, holdout, wsum_clip, proof_blend, rw, lw, teacher, teacher_weight),
+        Tnn5Arch::T5B => build_t5b(T5B_WIDTH, false, GLOBAL_K, d4, holdout, wsum_clip, proof_blend, rw, lw, teacher, teacher_weight),
+        Tnn5Arch::T5B32 => build_t5b(T5B32_WIDTH, false, GLOBAL_K, d4, holdout, wsum_clip, proof_blend, rw, lw, teacher, teacher_weight),
+        Tnn5Arch::T5B64 => build_t5b(T5B64_WIDTH, false, GLOBAL_K, d4, holdout, wsum_clip, proof_blend, rw, lw, teacher, teacher_weight),
+        Tnn5Arch::T5B3P => build_t5b(T5B32_WIDTH, true, crate::globals30::GLOBAL_K3, d4, holdout, wsum_clip, proof_blend, rw, lw, teacher, teacher_weight),
     }
 }
 
@@ -227,7 +246,7 @@ fn load_into(w: &mut ModelWeights, net: &Tnn5Net) {
     set(w, "dtab", net.dtab.clone());
     set(w, "l1w", to_col_major(&net.l1_w, nb * l1, net.l1_in()));
     set(w, "l1b", net.l1_b.clone());
-    set(w, "l1gw", to_col_major(&net.l1_gw, nb * l1, GLOBAL_K));
+    set(w, "l1gw", to_col_major(&net.l1_gw, nb * l1, net.globals));
     set(w, "filmg", net.film_g.clone());
     set(w, "filmb", net.film_b.clone());
     set(w, "outw", to_col_major(&net.out_w, nb, net.out_in()));
@@ -236,10 +255,10 @@ fn load_into(w: &mut ModelWeights, net: &Tnn5Net) {
         Tnn5Arch::T5A => {
             set(w, "lutb", net.lut_b.clone());
         }
-        Tnn5Arch::T5B | Tnn5Arch::T5B32 | Tnn5Arch::T5B64 => {
+        Tnn5Arch::T5B | Tnn5Arch::T5B32 | Tnn5Arch::T5B64 | Tnn5Arch::T5B3P => {
             set(w, "dw", net.dw.clone());
             set(w, "dwb", net.dw_b.clone());
-            set(w, "l2w", to_col_major(&net.l2_w, nb * net.l2, l1));
+            set(w, "l2w", to_col_major(&net.l2_w, nb * net.l2, if net.pair { 2 * l1 } else { l1 }));
             set(w, "l2b", net.l2_b.clone());
         }
     }
@@ -252,7 +271,7 @@ fn extract(w: &ModelWeights, base: &Tnn5Net) -> Tnn5Net {
     n.dtab = get(w, "dtab");
     n.l1_w = from_col_major(&get(w, "l1w"), nb * l1, n.l1_in());
     n.l1_b = get(w, "l1b");
-    n.l1_gw = from_col_major(&get(w, "l1gw"), nb * l1, GLOBAL_K);
+    n.l1_gw = from_col_major(&get(w, "l1gw"), nb * l1, n.globals);
     n.film_g = get(w, "filmg");
     n.film_b = get(w, "filmb");
     n.out_w = from_col_major(&get(w, "outw"), nb, n.out_in());
@@ -261,10 +280,10 @@ fn extract(w: &ModelWeights, base: &Tnn5Net) -> Tnn5Net {
         Tnn5Arch::T5A => {
             n.lut_b = get(w, "lutb");
         }
-        Tnn5Arch::T5B | Tnn5Arch::T5B32 | Tnn5Arch::T5B64 => {
+        Tnn5Arch::T5B | Tnn5Arch::T5B32 | Tnn5Arch::T5B64 | Tnn5Arch::T5B3P => {
             n.dw = get(w, "dw");
             n.dw_b = get(w, "dwb");
-            n.l2_w = from_col_major(&get(w, "l2w"), nb * n.l2, l1);
+            n.l2_w = from_col_major(&get(w, "l2w"), nb * n.l2, if n.pair { 2 * l1 } else { l1 });
             n.l2_b = get(w, "l2b");
         }
     }

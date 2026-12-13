@@ -26,6 +26,7 @@ mod gpusf;
 mod gpu_tnn5;
 #[cfg(feature = "gpu")]
 mod gpu_tsn4;
+mod globals30;
 mod tnn5_train;
 mod tsn4;
 mod trainer;
@@ -806,6 +807,8 @@ fn run_train_subcmd(args: &[String]) -> ExitCode {
         Some("rank") => return shrink::run_rank(&args[1..]),
         Some("upscale") => return shrink::run_upscale(&args[1..]),
         Some("upscale-t5b") => return tnn5_train::run_upscale_t5b(&args[1..]),
+        Some("convert5") => return tnn5_train::run_convert5(&args[1..]),
+        Some("parity5dump") => return tnn5_train::run_parity5dump(&args[1..]),
         Some("split") => return shrink::run_split(&args[1..]),
         Some("remap") => return shrink::run_remap(&args[1..]),
         Some("smallnet") => return smallnet::run_smallnet(&args[1..]),
