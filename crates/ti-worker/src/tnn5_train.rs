@@ -1222,12 +1222,23 @@ pub fn export_tnn5(args: &[String]) -> Result<(), String> {
         let (cp, dis) = eng.eval_with_dis(&b, 0);
         wq = wq.max((400.0 * fw.y - cp as f32).abs());
         let row = &net.dis_w[fw.bucket * dim..(fw.bucket + 1) * dim];
-        let d: f32 = row
-            .iter()
-            .zip(fw.h1.iter().chain(fw.h2.iter()))
-            .map(|(a, b)| a * b)
-            .sum::<f32>()
-            + net.dis_b[fw.bucket];
+        // Pair nets: dis features are [h1_c || h1_c^2 || h2 || h2^2] (h2 already clamped).
+        let feat: Vec<f32> = if net.pair {
+            let mut v = Vec::with_capacity(dim);
+            for &t in &fw.h1 {
+                v.push(t.clamp(0.0, 1.0));
+            }
+            for &t in &fw.h1 {
+                let c = t.clamp(0.0, 1.0);
+                v.push(c * c);
+            }
+            v.extend(fw.h2.iter().cloned());
+            v.extend(fw.h2.iter().map(|&t| t * t));
+            v
+        } else {
+            fw.h1.iter().chain(fw.h2.iter()).cloned().collect()
+        };
+        let d: f32 = row.iter().zip(feat.iter()).map(|(a, b)| a * b).sum::<f32>() + net.dis_b[fw.bucket];
         let want = ((400.0 * d.max(0.0)).round() as i32).clamp(0, 30000);
         wd = wd.max((want - dis).abs());
     }
