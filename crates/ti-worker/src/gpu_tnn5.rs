@@ -427,11 +427,13 @@ pub fn run(arch: Tnn5Arch, c: GpuCfg) -> Result<(), String> {
             buckets: nb,
         }];
         if arch.is_b() {
+            // Pair nets (T5B3P) have l2 fan-in 2*l1 — Muon NS dims must match.
+            let l2_in = if base.pair { 2 * l1 } else { l1 };
             shapes.push(crate::gpumuon::MuonShape {
                 name: "l2w".into(),
-                size: nb * base.l2 * l1,
+                size: nb * base.l2 * l2_in,
                 rows: base.l2,
-                cols: l1,
+                cols: l2_in,
                 buckets: nb,
             });
         }
