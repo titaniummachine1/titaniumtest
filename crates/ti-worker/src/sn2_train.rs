@@ -424,6 +424,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let muon_lr0 = crate::flag_f64(args, "--muon-lr").unwrap_or(2e-3) as f32;
     let seed = crate::flag_u64(args, "--seed").unwrap_or(7);
     let max_epochs = crate::flag_u64(args, "--max-epochs").unwrap_or(if qat_mode { 4 } else { 60 }) as usize;
+    // LAWS A13: standard runs take the whole frontier dump (81M records); subsets only as experiments.
+    if experiment.is_none() && max_pairs < 10_000_000 {
+        return Err(format!("standard smallnet2 needs --max-pairs >= 10000000 (got {max_pairs}); pass --experiment NAME for smoke runs"));
+    }
+    if experiment.is_some() && !out.contains("experiments/") && !out.contains("experiments\\") {
+        return Err(format!("--experiment output must be under an experiments/ folder (got {out})"));
+    }
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let all = load_pairs(&pairs_path, max_pairs)?;
     if all.len() < 1000 {

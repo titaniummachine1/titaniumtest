@@ -428,6 +428,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let muon_lr0 = crate::flag_f64(args, "--muon-lr").unwrap_or(2e-3) as f32;
     let seed = crate::flag_u64(args, "--seed").unwrap_or(7);
     let max_epochs = crate::flag_u64(args, "--max-epochs").unwrap_or(if qat_mode { 3 } else { 40 }) as usize;
+    // LAWS A13: subsets only as experiments (output stamped EXPERIMENT, never a result).
+    if experiment.is_none() && max_pos < 1_000_000 {
+        return Err(format!("standard policy2 needs --max-pos >= 1000000 (got {max_pos}); pass --experiment NAME for smoke runs"));
+    }
+    if experiment.is_some() && !out.contains("experiments/") && !out.contains("experiments\\") {
+        return Err(format!("--experiment output must be under an experiments/ folder (got {out})"));
+    }
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let paths: Vec<String> = games_s.split(',').map(|s| s.trim().to_string()).collect();
     let all = load_items(&paths, max_pos)?;
