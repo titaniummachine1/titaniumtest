@@ -878,6 +878,37 @@ pub fn d4_canon_me_opp(occ0: u64, occ1: u64, stm: u8) -> (u64, u64) {
     (0..8).map(|k| (crate::geom::transform_bb(m, k), crate::geom::transform_bb(o, k))).min().unwrap()
 }
 
+/// Canonical (me, opp) plus the D4 mode achieving it (first minimizer, same order as `.min()`).
+pub fn d4_canon_mode(occ0: u64, occ1: u64, stm: u8) -> (u64, u64, usize) {
+    let (m, o) = if stm == 0 { (occ0, occ1) } else { (occ1, occ0) };
+    let mut best: Option<(u64, u64, usize)> = None;
+    for k in 0..8 {
+        let t = (crate::geom::transform_bb(m, k), crate::geom::transform_bb(o, k), k);
+        if best.is_none() || (t.0, t.1) < (best.unwrap().0, best.unwrap().1) {
+            best = Some(t);
+        }
+    }
+    best.unwrap()
+}
+
+/// Apply a D4 mode to a packed 12-bit move (clone sentinel 62 and pass 0xFFF pass through).
+pub fn transform_packed_mv(packed: u16, mode: usize) -> u16 {
+    if packed == 0 || packed == 0xFFF {
+        return packed;
+    }
+    let (from, to, is_clone, is_pass) = crate::data::unpack12(packed);
+    if is_pass {
+        return packed;
+    }
+    let map = &crate::mapper::MAPS[mode];
+    let nt = map[to as usize] as u8;
+    if is_clone {
+        crate::data::pack12(-1, nt, true, false)
+    } else {
+        crate::data::pack12(map[from as usize] as i16, nt, false, false)
+    }
+}
+
 /// D1613: 64-bit key of a position's D4 class (side to move, opponent; minimum over the 8 symmetries, as pool_key).
 pub fn d4_key(occ0: u64, occ1: u64, stm: u8) -> u64 {
     let (a, b) = d4_canon_me_opp(occ0, occ1, stm);
@@ -4979,11 +5010,25 @@ pub fn run_compact_d4(args: &[String]) -> ExitCode {
                     let occ0 = u64::from_le_bytes(c[0..8].try_into().unwrap());
                     let occ1 = u64::from_le_bytes(c[8..16].try_into().unwrap());
                     let stm = c[40];
-                    let (cm, co) = d4_canon_me_opp(occ0, occ1, stm);
+                    let (cm, co, mode) = d4_canon_mode(occ0, occ1, stm);
                     let s = (crate::dag::splitmix(cm ^ co.rotate_left(17)) as usize) & (SHARDS - 1);
                     sw[s].write_all(&cm.to_le_bytes()).map_err(|e| e.to_string())?;
                     sw[s].write_all(&co.to_le_bytes()).map_err(|e| e.to_string())?;
-                    sw[s].write_all(c).map_err(|e| e.to_string())?;
+                    // D2377: canonicalize best/played moves into the same frame as (cm, co)
+                    // before pooling copies them into merged rows (else moves point at
+                    // squares in the source orientation while the board is canonical).
+                    let src = crate::data::Rec::from_bytes(c);
+                    let (bm, pm) = (transform_packed_mv(src.best_mv, mode), transform_packed_mv(src.played_mv, mode));
+                    if bm != src.best_mv || pm != src.played_mv {
+                        let mut rb = c.to_vec();
+                        let u24 = bm as u32 | ((pm as u32) << 12);
+                        rb[45] = (u24 & 0xFF) as u8;
+                        rb[46] = ((u24 >> 8) & 0xFF) as u8;
+                        rb[47] = ((u24 >> 16) & 0xFF) as u8;
+                        sw[s].write_all(&rb).map_err(|e| e.to_string())?;
+                    } else {
+                        sw[s].write_all(c).map_err(|e| e.to_string())?;
+                    }
                 }
                 left -= n as u64;
             }
