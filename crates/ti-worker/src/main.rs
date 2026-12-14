@@ -423,24 +423,21 @@ fn print_help() {
 }
 
 fn run_relabel_local(args: &[String]) -> ExitCode {
-    // LAWS A12 (D927): STANDARD = labels only from the current main engine (behavioural check), its own net / policy /
-    // SmallNet, TT 2^22, >= 5,000 nodes; --net / --policy / --tt-bits / --force are refused. EXPERIMENT (D931): only
-    // with --experiment NAME; the overrides are allowed and the output must be under experiments/.
+    // LAWS A12 / D22 / D24b: legacy fixed-node relabeler is refused on the standard path.
+    // Standard relabeling runs via `ti data queue-relabel` + `ti ltc --targets` / `--rootq-tdat`
+    // using canonical `armD` (`armlabel::label_position`: SmallNet OFF, cold-TT + hot-EvalCache).
     let exp = genguard::experiment(args);
     genguard::announce("relabel", &exp);
     if exp.is_none() {
-        if let Err(e) = genguard::refuse_weakening_flags("relabel", args, &["--net", "--policy", "--tt-bits", "--force"]) {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
+        eprintln!("relabel: legacy fixed-node relabeler is refused on the standard path (LAWS D22/D24b); use `ti data queue-relabel` + `ti ltc --targets ...` (or `--rootq-tdat ...`) which runs canonical armD (cold-TT + hot-EvalCache, SmallNet OFF)");
+        return ExitCode::FAILURE;
     }
-    let nodes = flag_u64(args, "--nodes").unwrap_or_else(|| genguard::standard().nodes);
-    if exp.is_none() {
-        if let Err(e) = genguard::check_nodes("relabel", nodes) {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
-        }
+    if let Err(e) = genguard::refuse_weakening_flags("relabel", args, &["--nodes"]) {
+        let _ = e;
+        eprintln!("relabel: flat `--nodes` fixed-budget labeling is forbidden even under `--experiment` (LAWS D24b); using canonical `armlabel::label_position` (armD)");
+        return ExitCode::FAILURE;
     }
+    let force = has_flag(args, "--force");
     for (flag, is_out) in [("--tdat", false), ("--tdat-out", true), ("--out", true), ("--in", false)] {
         if let Some(p) = flag_str(args, flag) {
             let r = if is_out { genguard::check_output("relabel", &exp, &p) } else { genguard::check_inputs("relabel", &exp, [p.as_str()]) };
@@ -450,31 +447,38 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
             }
         }
     }
-    if let (Some(_), Some(pol)) = (&exp, flag_str(args, "--policy")) {
+    if let Some(pol) = flag_str(args, "--policy") {
         titanium::policy::configure(&pol);
     }
-    match (genguard::require_main_engine("relabel"), &exp) {
-        (Ok(id), _) => eprintln!("relabel: engine = current main {} (identity check: {} positions, {} nodes equal)", id.main_commit, id.positions, id.nodes),
-        (Err(e), None) => {
-            if let Err(e2) = genguard::rebuild_and_rerun("relabel", &e) {
-                eprintln!("{e}
-{e2}");
-            }
-            return ExitCode::FAILURE;
-        }
-        (Err(e), Some(_)) => eprintln!("relabel: EXPERIMENT engine differs from main (allowed in an experiment): {e}"),
+    match genguard::require_main_engine("relabel") {
+        Ok(id) => eprintln!("relabel: engine = current main {} (identity check: {} positions, {} nodes equal)", id.main_commit, id.positions, id.nodes),
+        Err(e) => eprintln!("relabel: EXPERIMENT engine differs from main (allowed in an experiment): {e}"),
+    }
+    if let Err(e) = crate::armlabel::init_label_process("relabel") {
+        eprintln!("{e}");
+        return ExitCode::FAILURE;
     }
     let threads = resolve_threads(args);
-    let bz_rules = !has_flag(args, "--classic");
-    let tt_bits = match &exp {
-        Some(_) => flag_u64(args, "--tt-bits").map_or(genguard::standard().tt_bits, |v| v as usize),
-        None => genguard::standard().tt_bits,
+    let tt_bits = flag_u64(args, "--tt-bits")
+        .map_or(crate::armlabel::LABEL_TT_BITS, |v| (v as usize).clamp(10, 25));
+    let net_spec = flag_str(args, "--net")
+        .or_else(|| flag_str(args, "--network"))
+        .unwrap_or_else(|| "bundled".into());
+    let owned_net: Option<Nnue> = if net_spec == "bundled" {
+        None
+    } else {
+        match Nnue::load(&net_spec) {
+            Ok(n) => Some(n),
+            Err(e) => {
+                eprintln!("relabel: load net {net_spec}: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
     };
-    let net_spec = match &exp {
-        Some(_) => flag_str(args, "--net").unwrap_or_else(|| "bundled".into()),
-        None => "bundled".to_string(),
+    let nn: &'static Nnue = match owned_net {
+        Some(n) => Box::leak(Box::new(n)),
+        None => Nnue::bundled_static(),
     };
-    let force = exp.is_some() && has_flag(args, "--force");
 
     if let Some(tdat_in) = flag_str(args, "--tdat") {
         let Some(tdat_out) = flag_str(args, "--tdat-out") else {
@@ -486,18 +490,6 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
             eprintln!("relabel: {out_file} exists; refusing to overwrite (pick a new --tdat-out)");
             return ExitCode::FAILURE;
         }
-        let owned_net = if net_spec == "bundled" {
-            None
-        } else {
-            match Nnue::load(&net_spec) {
-                Ok(n) => Some(n),
-                Err(e) => {
-                    eprintln!("relabel: load net {net_spec}: {e}");
-                    return ExitCode::FAILURE;
-                }
-            }
-        };
-        let nn: &Nnue = owned_net.as_ref().unwrap_or_else(|| Nnue::bundled_static());
         let mut t = match trainer::Tdat::open(&tdat_in) {
             Ok(t) => t,
             Err(e) => {
@@ -559,15 +551,17 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
         let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
         let total = t.rows;
         println!(
-            "=== TitaniumTest Persistent .tdat Relabeler ===\n\
+            "=== TitaniumTest Canonical armD .tdat Relabeler ===\n\
              Input    : {tdat_in}.tdat ({total} rows, {:.1} MB streaming)\n\
              Output   : {out_file}\n\
-             Config   : {nodes} nodes/pos, {threads} threads, tt_bits={tt_bits}, bz={bz_rules}, net={net_spec}",
-            (total * data::REC) as f64 / 1_048_576.0
+             Config   : armD cold-TT 2^{tt_bits} + hot-EvalCache 2^{}, {threads} threads, net={net_spec}",
+            (total * data::REC) as f64 / 1_048_576.0,
+            crate::armlabel::LABEL_ECACHE_BITS
         );
         let t0 = Instant::now();
         let mut batch: Vec<data::Rec> = Vec::with_capacity(1 << 16);
         let aborted = std::sync::atomic::AtomicBool::new(false);
+        let poison_skipped = AtomicUsize::new(0);
         while done < total {
             if let Some(f) = stopctl::requested(Some(&run_dir)) {
                 let _ = w.flush();
@@ -582,7 +576,7 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
                 return ExitCode::FAILURE;
             }
             let scores: Vec<std::sync::atomic::AtomicI32> = (0..batch.len())
-                .map(|_| std::sync::atomic::AtomicI32::new(0))
+                .map(|_| std::sync::atomic::AtomicI32::new(i32::MIN))
                 .collect();
             let next_idx = AtomicUsize::new(0);
             let t_b = Instant::now();
@@ -593,13 +587,7 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
                     let next_ref = &next_idx;
                     let (aborted, run_dir) = (&aborted, &run_dir);
                     sc.spawn(move || {
-                        let mut searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
-                        searcher.set_nnue(Some(nn));
-                        let limits = SearchLimits {
-                            time: None,
-                            max_nodes: Some(nodes),
-                            max_depth: u8::MAX,
-                        };
+                        let mut searcher = crate::armlabel::new_label_searcher(Some(nn), tt_bits);
                         loop {
                             if aborted.load(Ordering::Relaxed) || stopctl::requested(Some(run_dir)).is_some() {
                                 aborted.store(true, Ordering::Relaxed);
@@ -611,13 +599,12 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
                             }
                             for j in i..(i + 16).min(batch_ref.len()) {
                                 let b = mapper::board_of(&batch_ref[j], 0);
-                                searcher.reset_for_new_game();
-                                let r = if bz_rules {
-                                    searcher.search_bz(&b, &limits)
-                                } else {
-                                    searcher.search(&b, &limits)
+                                let lab = crate::armlabel::label_position(&mut searcher, nn, b.occ[0], b.occ[1], b.turn);
+                                let sc_val = match lab.use_ {
+                                    crate::armlabel::LabelUse::DropPoison => i32::MIN,
+                                    crate::armlabel::LabelUse::ProvenMate | crate::armlabel::LabelUse::Keep | crate::armlabel::LabelUse::SkipTooEasy => lab.score,
                                 };
-                                scores_ref[j].store(r.score, Ordering::Relaxed);
+                                scores_ref[j].store(sc_val, Ordering::Relaxed);
                             }
                         }
                     });
@@ -631,8 +618,13 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             for (r, s_at) in batch.iter_mut().zip(scores.iter()) {
-                r.cp = s_at.load(Ordering::Relaxed) as f32;
-                r.relabel_src = 3;
+                let s = s_at.load(Ordering::Relaxed);
+                if s == i32::MIN {
+                    poison_skipped.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    r.cp = s as f32;
+                    r.relabel_src = 3;
+                }
                 if let Err(e) = w.write_all(&r.to_bytes()) {
                     eprintln!("relabel: write: {e}");
                     return ExitCode::FAILURE;
@@ -668,7 +660,7 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
             eprintln!("relabel: rename: {e}");
             return ExitCode::FAILURE;
         }
-        let desc = format!("relabel({tdat_in},nodes={nodes},bz={bz_rules},net={net_spec})");
+        let desc = format!("relabel({tdat_in},armD,tt_bits={tt_bits},ecache={},net={net_spec},poison_skipped={})", crate::armlabel::LABEL_ECACHE_BITS, poison_skipped.load(Ordering::Relaxed));
         if let Err(e) = data::write_tdat_manifest(&tdat_out, &desc, total) {
             eprintln!("relabel: manifest: {e}");
             return ExitCode::FAILURE;
@@ -684,18 +676,6 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
         eprintln!("relabel: --out <out_dir> is required");
         return ExitCode::FAILURE;
     };
-    let owned_net = if net_spec == "bundled" {
-        None
-    } else {
-        match Nnue::load(&net_spec) {
-            Ok(n) => Some(n),
-            Err(e) => {
-                eprintln!("relabel: load net {net_spec}: {e}");
-                return ExitCode::FAILURE;
-            }
-        }
-    };
-    let nn: &Nnue = owned_net.as_ref().unwrap_or_else(|| Nnue::bundled_static());
 
     fs::create_dir_all(&out_dir).expect("relabel: create out_dir");
     if let Some(f) = stopctl::requested(Some(Path::new(&out_dir))) {
@@ -715,13 +695,14 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
     }
     let done_init = total_chunks - todo_chunks.len();
     println!(
-        "=== TitaniumTest Persistent Relabeler ===\n\
+        "=== TitaniumTest Persistent Relabeler (armD) ===\n\
          Bin File : {bin_path} ({total_rows} rows, {:.1} MB loaded ONCE in RAM)\n\
          Out Dir  : {out_dir}\n\
          Progress : {done_init}/{total_chunks} chunks already done ({} remaining)\n\
-         Config   : {nodes} nodes/pos, {threads} persistent Searcher threads (1 thread/search)",
+         Config   : armD cold-TT 2^{tt_bits} + hot-EvalCache 2^{}, {threads} threads",
         data.len() as f64 / 1_048_576.0,
-        todo_chunks.len()
+        todo_chunks.len(),
+        crate::armlabel::LABEL_ECACHE_BITS
     );
 
     let t0 = Instant::now();
@@ -751,13 +732,7 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
                 let next_idx_ref = &next_idx;
                 let aborted_ref = &aborted;
                 sc.spawn(move || {
-                    let mut searcher = Searcher::with_tt_bits_unconfigured(tt_bits);
-                    searcher.set_nnue(Some(nn));
-                    let limits = SearchLimits {
-                        time: None,
-                        max_nodes: Some(nodes),
-                        max_depth: u8::MAX,
-                    };
+                    let mut searcher = crate::armlabel::new_label_searcher(Some(nn), tt_bits);
                     loop {
                         if aborted_ref.load(Ordering::Relaxed) || stopctl::requested(Some(stop_dir)).is_some() {
                             aborted_ref.store(true, Ordering::Relaxed);
@@ -772,9 +747,12 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
                             let rec = &data_ref[row * 25..row * 25 + 25];
                             let u = |off: usize| u64::from_le_bytes(rec[off..off + 8].try_into().unwrap());
                             let b = Board::from_occ(u(0), u(8), u(16), rec[24]);
-                            searcher.reset_for_new_game();
-                            let r = if bz_rules { searcher.search_bz(&b, &limits) } else { searcher.search(&b, &limits) };
-                            *results_ref[j].lock().unwrap() = (r.score, r.depth, r.nodes);
+                            let lab = crate::armlabel::label_position(&mut searcher, nn, b.occ[0], b.occ[1], b.turn);
+                            let sc_val = match lab.use_ {
+                                crate::armlabel::LabelUse::DropPoison => i32::MIN,
+                                crate::armlabel::LabelUse::ProvenMate | crate::armlabel::LabelUse::Keep | crate::armlabel::LabelUse::SkipTooEasy => lab.score,
+                            };
+                            *results_ref[j].lock().unwrap() = (sc_val, lab.depth, lab.nodes);
                         }
                     }
                 });

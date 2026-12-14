@@ -79,6 +79,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         crate::armlabel::COLD_FROM_PLY.store(v as u32, Relaxed);
         eprintln!("ltc: warm plies < {}, cold plies >= {} (D2299 fallback)", v, v);
     }
+    // D2380/D2391: unified canonical armD root-Q relabeling entry point (`ti ltc --rootq-tdat ...`).
+    if f("--rootq-tdat").is_some() {
+        return crate::rootq::run(args);
+    }
     // D1700: Stage 2 of the hybrid labeler reads an explicit target list (the .zxlabels.tsv DROPS) instead of games
     if f("--targets").is_some() {
         return run_targets(args);
@@ -334,6 +338,7 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     let out = f("--out").ok_or("ltc --targets needs --out STEM")?;
     let pv_out = f("--pv-out");
     let proof_out = f("--proof-out");
+    let rootq_out_path = f("--rootq-out");
     // Phase 0: --tail is optional (None = no held-out guard; previously this needed
     // a dummy empty file). Val-tail protection still applies whenever --tail is given.
     let tail = f("--tail");
@@ -376,9 +381,11 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         return Err("ltc: legacy serve-based labeling (--unsafe-fixed-nodes, or --nodes without proof-hunt flags) requires --experiment NAME (standard path always uses armD; D22 proof hunts pass --pv-out/--proof-out)".into());
     }
     if use_armd {
-        eprintln!("ltc: {}", crate::armlabel::WHY_ARMD);
         eprintln!("ltc: label policy = armD greedy-regret (D24 default, shared with ti gen); to use the legacy serve path pass --unsafe-fixed-nodes N (or explicit --ms/--nodes/--tier/--pv-out)");
     } else {
+        if rootq_out_path.is_some() {
+            return Err("ltc: --rootq-out requires canonical armD mode (cannot mix root-Q with legacy fixed-node serve mode)".into());
+        }
         eprintln!("ltc: legacy serve-based labeling (explicit opt-out, NOT D24; never mix into armD datasets)");
     }
     let stc_only = match f("--tier").as_deref() {
@@ -515,6 +522,8 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     // armD path counters (D24): too-easy skips have no legacy bucket; node sum + reason
     // histogram prove the shared entry point behaves identically to ti gen.
     let n_skip = AtomicUsize::new(0);
+    let n_rq_frames = AtomicUsize::new(0);
+    let n_rq_poison = AtomicUsize::new(0);
     let n_armd_nodes = AtomicU64::new(0);
     let armd_reasons: Mutex<std::collections::HashMap<String, u64>> = Mutex::new(std::collections::HashMap::new());
     let errs: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -571,6 +580,10 @@ fn run_targets(args: &[String]) -> Result<(), String> {
         Some(p) => Some(Mutex::new(std::io::BufWriter::new(open(p)?))),
         None => None,
     };
+    let rootq_writer: Option<Mutex<std::io::BufWriter<std::fs::File>>> = match &rootq_out_path {
+        Some(p) => Some(Mutex::new(std::io::BufWriter::with_capacity(1 << 20, open(p)?))),
+        None => None,
+    };
     let done_out = Mutex::new(std::io::BufWriter::new(
         std::fs::OpenOptions::new()
             .append(true)
@@ -596,6 +609,13 @@ fn run_targets(args: &[String]) -> Result<(), String> {
             }
         }
         if let Some(w) = &proof_writer {
+            let mut w = w.lock().unwrap();
+            w.flush().map_err(|e| e.to_string())?;
+            if sync {
+                w.get_ref().sync_data().map_err(|e| e.to_string())?;
+            }
+        }
+        if let Some(w) = &rootq_writer {
             let mut w = w.lock().unwrap();
             w.flush().map_err(|e| e.to_string())?;
             if sync {
@@ -632,29 +652,9 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     };
     let t0 = std::time::Instant::now();
     let nn: &'static titanium::nnue::Nnue = titanium::nnue::Nnue::bundled_static();
-    // D2078 (user order: maximum-quality labels): SmallNet child-prune OFF for ALL
-    // in-process armD labeling. Process-wide switch, read fresh at every search
-    // start (root.rs); set once here before threads spawn (happens-before via
-    // scope), never toggled back in this process — every in-process search below
-    // IS a label. Spawned `ti serve` children (non-armD path) get --no-smallnet-prune
-    // explicitly (see Uai::spawn). armlabel.rs itself untouched (D1986 freeze holds).
+    // D2078 + D2180 + D2391: canonical SmallNet child-prune OFF, pinned label knobs, cold-TT + hot-EvalCache.
     if use_armd {
-        titanium::search::set_fut_sn(false);
-    }
-    assert!(
-        !use_armd || !titanium::search::fut_sn_on(),
-        "ti ltc armD requires smallnet_child_prune OFF (SmallNet ON poisons training labels)"
-    );
-    if use_armd {
-        eprintln!("search_config: smallnet_child_prune=OFF (full BigNet child eval; LMR/NMP active)");
-    }
-    // Step-0 item 1 (D2180): pin the explicit label knob table (same guarantee
-    // as ti gen: future knobs_main.txt match-tuning cannot drift label trees).
-    if use_armd {
-        if let Err(e) = crate::genguard::pin_label_knobs() {
-            return Err(format!("ltc: label knob pin: {e}"));
-        }
-        eprintln!("label_knobs: pinned explicit label table (Step-0 D2180; future knobs_main.txt match-tuning cannot drift ti ltc labels)");
+        crate::armlabel::init_label_process("ltc")?;
     }
     std::thread::scope(|s| {
         for _ in 0..threads {
@@ -663,19 +663,8 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                 // from the SAME code path as ti gen — an external serve binary cannot guarantee
                 // bit-identical iteration boundaries (D24 canary requirement).
                 let mut label_se = if use_armd {
-                    // D2299: small cold TT (default 2^17) + small ecache (2^15) under the global-flip
-                    // lock (ECACHE_BITS is global; ltc threads construct concurrently), restore 22 after.
-                    // --label-tt-bits N overrides the TT size for the cold-vs-smallTT canary.
-                    let ltb = n("--label-tt-bits", 17).clamp(10, 25) as usize;
-                    let mut se = {
-                        let _g = crate::gen::ECACHE_LOCK.lock().unwrap();
-                        titanium::search::set_ecache_bits(15);
-                        let s = titanium::search::Searcher::with_tt_bits_unconfigured(ltb);
-                        titanium::search::set_ecache_bits(22);
-                        s
-                    };
-                    se.set_nnue(Some(nn));
-                    Some(se)
+                    let ltb = n("--label-tt-bits", crate::armlabel::LABEL_TT_BITS as u64).clamp(10, 25) as usize;
+                    Some(crate::armlabel::new_label_searcher(Some(nn), ltb))
                 } else {
                     None
                 };
@@ -775,6 +764,27 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                             );
                             if let Err(e) = root_out.lock().unwrap().write_all(line.as_bytes()) {
                                 errs.lock().unwrap().push(format!("root write: {e}"));
+                            }
+                        }
+                        if let Some(rw) = &rootq_writer {
+                            let b_abs = Board::from_occ(abs0, abs1, 0, turn);
+                            if crate::armlabel::passes_rootq_stratification(
+                                &b_abs,
+                                crate::armlabel::ROOTQ_DEFAULT_MIN_EMPTIES,
+                                crate::armlabel::ROOTQ_DEFAULT_MIN_MOVES,
+                            ) {
+                                let rq = crate::armlabel::label_root_q(se, nn, &b_abs);
+                                n_armd_nodes.fetch_add(rq.nodes, Relaxed);
+                                if rq.poisoned {
+                                    n_rq_poison.fetch_add(1, Relaxed);
+                                } else {
+                                    let frame = crate::armlabel::rootq_frame_bytes(&b_abs, &b_abs, &rq.moves);
+                                    if let Err(e) = rw.lock().unwrap().write_all(&frame) {
+                                        errs.lock().unwrap().push(format!("rootq write: {e}"));
+                                    } else {
+                                        n_rq_frames.fetch_add(1, Relaxed);
+                                    }
+                                }
                             }
                         }
                         if let Err(e) = done_out.lock().unwrap().write_all(format!("{tk:016x}\n").as_bytes()) {
@@ -963,6 +973,9 @@ fn run_targets(args: &[String]) -> Result<(), String> {
             n_armd_nodes.load(Relaxed) as f64 / total,
             rs.iter().map(|(k, v)| format!("{k}={v}")).collect::<Vec<_>>().join(" ")
         );
+        if rootq_writer.is_some() {
+            eprintln!("ltc rootQ: {} frames written, {} poison-dropped", n_rq_frames.load(Relaxed), n_rq_poison.load(Relaxed));
+        }
     }
     if !errs.is_empty() {
         return Err(format!(

@@ -190,6 +190,10 @@ struct Counters {
     walk_games: AtomicU64,
     /// discarded walk openings (terminal or |d2| > 250 cp at ply k)
     walk_rerolls: AtomicU64,
+    /// root-Q policy frames written cleanly to `<stem>.rootq.bin`
+    rootq_frames: AtomicU64,
+    /// root-Q policy frames dropped due to `LabelUse::DropPoison`
+    rootq_poison: AtomicU64,
     /// reason histogram for the canary report
     armd_reasons: Mutex<HashMap<&'static str, u64>>,
 }
@@ -314,6 +318,40 @@ impl ProofOut {
     fn flush(&mut self) -> std::io::Result<()> {
         if let Some(w) = &mut self.w {
             w.flush()?;
+        }
+        Ok(())
+    }
+}
+
+struct RootQOut {
+    path: String,
+    w: Option<std::io::BufWriter<File>>,
+}
+
+impl RootQOut {
+    fn new(path: String) -> Self {
+        Self { path, w: None }
+    }
+
+    fn write_frames(&mut self, frames: &[Vec<u8>]) -> std::io::Result<()> {
+        if frames.is_empty() {
+            return Ok(());
+        }
+        if self.w.is_none() {
+            self.w = Some(std::io::BufWriter::with_capacity(1 << 20, File::create(&self.path)?));
+        }
+        let w = self.w.as_mut().unwrap();
+        for f in frames {
+            w.write_all(f)?;
+        }
+        w.flush()?;
+        w.get_ref().sync_data()
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if let Some(w) = &mut self.w {
+            w.flush()?;
+            w.get_ref().sync_data()?;
         }
         Ok(())
     }
@@ -492,10 +530,15 @@ pub fn run_gen(args: &[String]) -> ExitCode {
         eprintln!("gen: --unsafe-fixed-nodes / --nodes select the legacy fixed-budget labeler, which is EXPERIMENT-ONLY (pass --experiment NAME); the standard path always uses armD");
         return ExitCode::FAILURE;
     }
+    let explicit_rq = crate::flag_u64(args, "--rootq-every");
+    if use_armd && exp.is_none() && explicit_rq == Some(0) {
+        eprintln!("gen: --rootq-every 0 disables root-Q sidecar emission on the standard path (LAWS D24b); pass --experiment NAME");
+        return ExitCode::FAILURE;
+    }
+    let rootq_every: u64 = explicit_rq.unwrap_or(if use_armd { 16 } else { 0 });
     if use_armd {
-        eprintln!("gen: {}", crate::armlabel::WHY_ARMD);
-        // NOTE (D2086): the D2078 fut-off switch lives AFTER the identity block
-        // below — the main-engine identity check compares at bundled defaults.
+        // NOTE (D2086): the D2078 fut-off + D2391 hot-EvalCache init lives AFTER the
+        // identity block below — the main-engine identity check compares at bundled defaults.
     } else if explicit_nodes.is_some() {
         eprintln!("gen: WARNING: explicit --nodes selects the legacy fixed-budget labeler (deprecated); default is armD greedy-regret — silence this with --unsafe-fixed-nodes N");
     } else {
@@ -565,28 +608,12 @@ pub fn run_gen(args: &[String]) -> ExitCode {
             None
         }
     };
-    // D2078 (+GLM D2086: the identity check above MUST run at bundled defaults —
-    // it compares in-process node counts against a main serve child with futility
-    // ON; flipping the switch earlier makes every check fail into rebuild_and_rerun).
-    // From here on, moves AND armD labels share SmallNet-prune-free search.
+    // D2078 + D2180 + D2391: after identity check passes at bundled defaults, pin canonical armD labeling.
     if use_armd {
-        titanium::search::set_fut_sn(false);
-    }
-    assert!(
-        !use_armd || !titanium::search::fut_sn_on(),
-        "ti gen armD requires smallnet_child_prune OFF (SmallNet ON poisons training labels)"
-    );
-    if use_armd {
-        eprintln!("search_config: smallnet_child_prune=OFF (full BigNet child eval; LMR/NMP active)");
-    }
-    // Step-0 item 1 (D2180): pin the explicit label knob table. AFTER the
-    // identity check above (bundled defaults), BEFORE any searcher is built.
-    if use_armd {
-        if let Err(e) = crate::genguard::pin_label_knobs() {
-            eprintln!("gen: label knob pin: {e}");
+        if let Err(e) = crate::armlabel::init_label_process("gen") {
+            eprintln!("{e}");
             return ExitCode::FAILURE;
         }
-        eprintln!("label_knobs: pinned explicit label table (Step-0 D2180; future knobs_main.txt match-tuning cannot drift ti gen labels)");
     }
     let node_limit = Some(nodes);
     let default_threads = std::thread::available_parallelism().map_or(1, |n| n.get()).saturating_sub(2).clamp(1, 6) as u64;
@@ -674,7 +701,8 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     id["label_budget"] = serde_json::json!(if use_armd { "armD R1-R4 dynamic, 40k node fuse, depth cap min(10,empties+2)".to_string() } else { format!("fixed {nodes} nodes") });
     if use_armd {
         id["label_tt_bits"] = serde_json::json!(label_tt_bits);
-        id["label_ecache_bits"] = serde_json::json!(15);
+        id["label_ecache_bits"] = serde_json::json!(crate::armlabel::LABEL_ECACHE_BITS);
+        id["rootq_every"] = serde_json::json!(rootq_every);
         id["cold_from_ply"] = serde_json::json!(cold_from_ply);
         id["fut_sn_on"] = serde_json::json!(titanium::search::fut_sn_on());
     }
@@ -703,6 +731,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
     let worker_id = AtomicU32::new(0);
     let cnt = Counters::default();
     let proof_out = use_armd.then(|| Mutex::new(ProofOut::new(format!("{stem}.tiproof.tdat"))));
+    let rootq_out = (use_armd && rootq_every > 0).then(|| Mutex::new(RootQOut::new(format!("{stem}.rootq.bin"))));
     let seen_openings = SeenOpenings::new(64, 4_000_000);
     let err: Mutex<Option<String>> = Mutex::new(None);
     let t0 = std::time::Instant::now();
@@ -724,13 +753,16 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                         let _g = ECACHE_LOCK.lock().unwrap();
                         titanium::search::set_ecache_bits(22);
                         let ps = Searcher::with_tt_bits_unconfigured(tt_bits);
-                        titanium::search::set_ecache_bits(15);
-                        let ls = Searcher::with_tt_bits_unconfigured(label_tt_bits); // D2299 small cold TT + small ecache
+                        titanium::search::set_ecache_bits(crate::armlabel::LABEL_ECACHE_BITS);
+                        let ls = Searcher::with_tt_bits_unconfigured(label_tt_bits); // D2299 cold TT + D2391 hot ecache
                         titanium::search::set_ecache_bits(22); // restore default before releasing the lock
                         (ps, ls)
                     };
                     searcher.set_nnue(net);
                     label_searcher.set_nnue(net);
+                    if use_armd {
+                        label_searcher.set_fut_sn_local(false);
+                    }
                     // moves (codes) already played after this sequence: the DAG + games in flight
                     // code -> number of games that played it (DAG + in flight)
                     let played_from = |h: u64| -> Result<HashMap<u16, i64>, String> {
@@ -802,6 +834,9 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                         let mut prev_r0: Option<(i8, u8)> = None;
                         let mut trigger_leader: Option<u8> = None;
                         let mut ml = MoveList::new();
+                        let mut prev_board: Option<Board> = None;
+                        let mut strat_plies: u64 = 0;
+                        let mut rq_frames: Vec<Vec<u8>> = Vec::new();
                         // D2162 stateless opening walk: k uniform in 6..=8 unlabeled plies from the
                         // start (book or startpos), 50/50 clone-vs-jump class then uniform in class.
                         // Seed stream: --seed ^ worker ^ game (disjoint across boxes with unique --seed,
@@ -853,6 +888,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                                         cnt.unlabeled_plies.fetch_add(1, Ordering::Relaxed);
                                     }
                                 }
+                                prev_board = wboards.last().copied();
                                 b = wb;
                                 ply = wk;
                                 cnt.walk_games.fetch_add(1, Ordering::Relaxed);
@@ -901,6 +937,27 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                                 let (lab, ts) = run_armd_label(&mut label_searcher, nn, &b, ply as u32, game, &cnt, label_dump.as_ref(), proof_out.as_ref());
                                 lab_best = lab.best;
                                 lab_ts = ts;
+                                if rootq_every > 0
+                                    && !matches!(lab.use_, crate::armlabel::LabelUse::DropPoison)
+                                    && crate::armlabel::passes_rootq_stratification(
+                                        &b,
+                                        crate::armlabel::ROOTQ_DEFAULT_MIN_EMPTIES,
+                                        crate::armlabel::ROOTQ_DEFAULT_MIN_MOVES,
+                                    )
+                                {
+                                    strat_plies += 1;
+                                    if (strat_plies - 1) % rootq_every == 0 {
+                                        let rq = crate::armlabel::label_root_q(&mut label_searcher, nn, &b);
+                                        cnt.armd_nodes.fetch_add(rq.nodes, Ordering::Relaxed);
+                                        if rq.poisoned {
+                                            cnt.rootq_poison.fetch_add(1, Ordering::Relaxed);
+                                        } else {
+                                            let parent = prev_board.unwrap_or(b);
+                                            rq_frames.push(crate::armlabel::rootq_frame_bytes(&parent, &b, &rq.moves));
+                                            cnt.rootq_frames.fetch_add(1, Ordering::Relaxed);
+                                        }
+                                    }
+                                }
                                 // R0 tail trigger (counsel D3): two consecutive labeled R0 plies with
                                 // the same absolute leader; movers alternate, so equal leader = opposite signs.
                                 if let Some(leader) = r0_tail_update(&mut prev_r0, lab.reason, lab.score, b.turn) {
@@ -1017,6 +1074,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                             best_bin.push((tm, ts));
                             plies_bin.push((titanium::ttcodec::move_code(mv) | ((r.depth as u16).min(63) << 10), safe_gen_score(&r)));
                             played.push(mv);
+                            prev_board = Some(b);
                             b = b.make(mv);
                             ply += 1;
                         }
@@ -1051,6 +1109,9 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                                     plies: std::mem::take(&mut plies_bin),
                                 };
                                 w.lock().unwrap().append(&pg, gid as u32, &best_bin).map_err(|e| format!("write {stem}.tgam/.tbst: {e}"))?;
+                                if let Some(rqo) = &rootq_out {
+                                    rqo.lock().unwrap().write_frames(&rq_frames).map_err(|e| format!("write {stem}.rootq.bin: {e}"))?;
+                                }
                             }
                             None => {
                                 cnt.dup_games.fetch_add(1, Ordering::Relaxed);
@@ -1097,6 +1158,12 @@ pub fn run_gen(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         }
     }
+    if let Some(rqo) = &rootq_out {
+        if let Err(e) = rqo.lock().unwrap().flush() {
+            eprintln!("gen: FAILED flushing rootq: {e}");
+            return ExitCode::FAILURE;
+        }
+    }
     if let Some(e) = err.lock().unwrap().take() {
         eprintln!("gen: FAILED: {e}");
         return ExitCode::FAILURE;
@@ -1124,7 +1191,7 @@ pub fn run_gen(args: &[String]) -> ExitCode {
         let mut reasons: Vec<(String, u64)> = cnt.armd_reasons.lock().unwrap().iter().map(|(k, v)| (k.to_string(), *v)).collect();
         reasons.sort_by(|a, b| b.1.cmp(&a.1));
         let rs: Vec<String> = reasons.iter().map(|(k, v)| format!("{k}={v}")).collect();
-        eprintln!("gen: armD labels {} (mean {:.0} nodes/ply, poison-dropped {}, too-easy-skipped {}, proven-saved {}) | reasons: {}", n, g(&cnt.armd_nodes) as f64 / n as f64, g(&cnt.armd_poison), g(&cnt.armd_skipped), g(&cnt.armd_proven_saved), rs.join(" "));
+        eprintln!("gen: armD labels {} (mean {:.0} nodes/ply, poison-dropped {}, too-easy-skipped {}, proven-saved {}, rootq-frames {}, rootq-poison {}) | reasons: {}", n, g(&cnt.armd_nodes) as f64 / n as f64, g(&cnt.armd_poison), g(&cnt.armd_skipped), g(&cnt.armd_proven_saved), g(&cnt.rootq_frames), g(&cnt.rootq_poison), rs.join(" "));
         eprintln!("gen: unlabeled plies {} (opening skip + R0 tail); tail games {}, tail flips {}", g(&cnt.unlabeled_plies), g(&cnt.tail_games), g(&cnt.tail_flip));
         eprintln!("gen: opening walk {} kept, {} rerolled (|d2|>250cp or terminal at ply k)", g(&cnt.walk_games), g(&cnt.walk_rerolls));
     }

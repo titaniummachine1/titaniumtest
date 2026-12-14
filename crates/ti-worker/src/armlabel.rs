@@ -21,27 +21,64 @@
 //! positions fast-exit with R0_saturated (KEPT, counted). Unconverged fuse hits and
 //! unconfirmed mates ROLL BACK to the last converged/non-oscillating depth via
 //! rollback_from (recording rolled_from + a diagnostic reason) and emit that label.
-//! `LabelUse::{DropPoison, SkipTooEasy}` are RETIRED (kept in the enum so the
-//! `ti gen` / `ti ltc` matches stay exhaustive with zero edits to those files);
-//! they are never constructed.
+//! `LabelUse::DropPoison` is emitted on 0-depth static fallbacks (`fuse_no_depth`,
+//! `floor_static`, `mate_clamp_static`) so callers MUST drop/never train on poisoned
+//! labels. `LabelUse::SkipTooEasy` is retired (never constructed).
 //!
-//! DETERMINISM CONTRACT (D2162 owner order + D2290 canary): warm is the DEFAULT. The
-//! searcher (TT + eval cache + killers + history) is shared across calls, so identical
-//! (board, net) inputs are NOT guaranteed bit-identical across callers/history; the
-//! reference behaviour is statistical, proven by the cold-vs-warm canary (D2290).
-//! `COLD_LABELS` (`--cold-labels`, wired in ti gen and ti ltc) restores the pre-D2162
-//! per-position reset for parity runs. Never cache across positions.
+//! DETERMINISM CONTRACT (D2162 + D2299 + D2391): Cold-TT + HOT-EvalCache by default.
+//! Every labeled position clears TT/killers/history (`reset_cold_search_keep_ecache`,
+//! eliminating parent->child echo bias) while keeping the deterministic static EvalCache
+//! HOT (2^20 entries/thread, cleared automatically on `set_nnue()`). Never cache mutable
+//! search bounds across positions.
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 use titanium::nnue::Nnue;
 use titanium::search::{evaluate, Searcher, SearchLimits, StopReason};
 use titanium::{Board, Move, MoveList};
 
+/// Canonical labeler EvalCache size: 2^20 entries (~16 MB/thread) kept HOT across same-net positions (D2391).
+pub const LABEL_ECACHE_BITS: usize = 20;
+/// Canonical labeler cold TT size: 2^17 entries (~2.2 MB/thread), wiped before every position (D2299).
+pub const LABEL_TT_BITS: usize = 17;
+/// Default root-Q stratification thresholds (D2382): skip endgames / low-branching positions.
+pub const ROOTQ_DEFAULT_MIN_EMPTIES: usize = 10;
+pub const ROOTQ_DEFAULT_MIN_MOVES: usize = 12;
+
 /// Provenance tag written into every shard manifest / engine.json produced with this policy.
 pub const POLICY_ID: &str = "armD_greedy";
 
 /// Startup banner. Printed by every command that labels with armD.
-pub const WHY_ARMD: &str = "label policy = armD greedy-regret WDL-calibrated (D1827 + D1979 + D1982 + D1984: K_SEARCH=180.0 fitted armD scale, H_d same-scale |P180(v_d)-P180(E_pv)|, R0_saturated gated tail-0.02 + static side + H_d<=0.05 with mates excluded, mate check first, R1_quiet d_min(e<=23)=4 else 2, R3_horizon rollback, d>=2 floor, flat 40k fuse, cap min(10,e+2); 100% non-mate retention: mates go to proof pipeline, never dropped) [SmallNet futility OFF for labels+gen moves, D2078]";
+pub const WHY_ARMD: &str = "label policy = armD greedy-regret WDL-calibrated (D1827 + D1979 + D1982 + D1984 + D2391: cold-TT + hot-EvalCache 2^20, K_SEARCH=180.0 fitted armD scale, H_d same-scale |P180(v_d)-P180(E_pv)|, R0_saturated gated tail-0.02 + static side + H_d<=0.05 with mates excluded, mate check first, R1_quiet d_min(e<=23)=4 else 2, R3_horizon rollback, d>=2 floor, flat 40k fuse, cap min(10,e+2); DropPoison on 0-depth static fallbacks; mates -> proof pipeline) [SmallNet child-prune OFF, D2078]";
+
+/// Initialize process-wide canonical labeling configuration (`SmallNet` child-prune OFF + pinned `label_knobs`).
+pub fn init_label_process(cmd: &str) -> Result<(), String> {
+    titanium::search::set_fut_sn(false);
+    assert!(
+        !titanium::search::fut_sn_on(),
+        "{cmd}: armD requires smallnet_child_prune OFF (SmallNet ON poisons training labels)"
+    );
+    crate::genguard::pin_label_knobs().map_err(|e| format!("{cmd}: label knob pin: {e}"))?;
+    eprintln!("{cmd}: {WHY_ARMD}");
+    eprintln!(
+        "{cmd}: search_config: smallnet_child_prune=OFF, cold-TT (2^{LABEL_TT_BITS}) + hot-EvalCache (2^{LABEL_ECACHE_BITS}/thread, D2391), label_knobs pinned"
+    );
+    Ok(())
+}
+
+/// Construct a canonical labeler `Searcher` with cold TT (`tt_bits`) and HOT EvalCache (`2^LABEL_ECACHE_BITS`).
+pub fn new_label_searcher(nn: Option<&'static Nnue>, tt_bits: usize) -> Searcher<'static> {
+    let mut se = {
+        let _g = crate::gen::ECACHE_LOCK.lock().unwrap();
+        titanium::search::set_ecache_bits(LABEL_ECACHE_BITS);
+        let s = Searcher::with_tt_bits_unconfigured(tt_bits);
+        titanium::search::set_ecache_bits(22);
+        s
+    };
+    se.set_nnue(nn);
+    se.set_fut_sn_local(false);
+    se
+}
 
 // ---------------------------------------------------------------------------
 // Canonical WDL scales (D1944 head-to-head fit + D1970 per-empties regime table).
@@ -546,11 +583,22 @@ pub fn label_position_ply(
     turn: u8,
     ply: u32,
 ) -> ArmDLabel {
-    // Always cold by default (COLD_FROM_PLY==0); --cold-from-ply N>0 keeps plies < N warm.
+    // Always cold-TT by default (COLD_FROM_PLY==0); preserve static EvalCache across same-net calls (D2391).
     if COLD_LABELS.load(Ordering::Relaxed) || cold_for_ply(ply) {
-        se.reset_for_new_game();
+        se.reset_cold_search_keep_ecache();
     }
     let b = Board::from_occ(occ0, occ1, 0, turn);
+    if b.bz_over() {
+        let (bx, bo) = b.bz_counts();
+        let (me, opp) = if b.turn == 0 { (bx, bo) } else { (bo, bx) };
+        return if me > opp {
+            ArmDLabel { best: None, score: 100_000, nodes: 0, depth: 0, reason: "terminal_win", use_: LabelUse::ProvenMate, rolled_from: None }
+        } else if me < opp {
+            ArmDLabel { best: None, score: -100_000, nodes: 0, depth: 0, reason: "terminal_loss", use_: LabelUse::ProvenMate, rolled_from: None }
+        } else {
+            ArmDLabel { best: None, score: 0, nodes: 0, depth: 0, reason: "terminal_draw", use_: LabelUse::Keep, rolled_from: None }
+        };
+    }
     let empties: u32 = (b.occ[0] | b.occ[1]).count_ones();
     let empties = 49u32.saturating_sub(empties);
     let k_s = K_SEARCH;
@@ -671,6 +719,33 @@ pub fn label_position_ply(
                 }
             }
         }
+        // Exact depth-1 completion: root.rs stops a max_depth>=2 search at depth 1
+        // with StopReason::Completed only on an exact mate-in-1 or exact non-heuristic
+        // terminal tree (`!self.heuristic_used`). Handle directly instead of misrouting
+        // into `floor_static` DropPoison (D2392).
+        if !aborted && traj.len() == 1 && traj[0].depth == 1 {
+            let a = &traj[0];
+            if a.score.unsigned_abs() >= PROVEN_CP as u32 {
+                return ArmDLabel {
+                    best: a.best.or(best_mv),
+                    score: a.score,
+                    nodes: spent,
+                    depth: 1,
+                    reason: "mate_proven_d1",
+                    use_: LabelUse::ProvenMate,
+                    rolled_from: None,
+                };
+            }
+            return ArmDLabel {
+                best: a.best.or(best_mv),
+                score: a.score,
+                nodes: spent,
+                depth: 1,
+                reason: "exact_d1",
+                use_: LabelUse::Keep,
+                rolled_from: None,
+            };
+        }
         // Proven mate: two consecutive completed depths, same sign, mate-scale.
         // Goes to the proof pipeline (ltc writes the .tiproof rec); never training data.
         // D1982: checked BEFORE decide()/R0 (R0 also excludes mate-scale), so proven
@@ -720,6 +795,98 @@ pub fn label_position_ply(
         _ => "fuse_cap",
     };
     keep_from(&traj, pick, rf, why, spent, best_mv, static_root, floor)
+}
+
+/// D2382 root-Q stratification predicate: skip shallow endgames / low-branching positions.
+pub fn passes_rootq_stratification(b: &Board, min_empties: usize, min_moves: usize) -> bool {
+    let empties = 49 - (b.occ[0] | b.occ[1]).count_ones() as usize;
+    if empties < min_empties {
+        return false;
+    }
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    for m in b.legal_moves().iter() {
+        if m.is_pass() {
+            continue;
+        }
+        let nc = b.make(m);
+        seen.insert((nc.occ[0], nc.occ[1]));
+    }
+    seen.len() >= min_moves
+}
+
+/// Canonical root-Q output from scoring all clone-deduped legal moves of `child` via `label_position`.
+pub struct RootQResult {
+    pub moves: Vec<(u16, i16)>,
+    pub nodes: u64,
+    pub proven_moves: usize,
+    pub poisoned: bool,
+    pub reasons: Vec<&'static str>,
+}
+
+/// Score every unique legal resulting move of `child` using canonical `armD` (`label_position`).
+/// Returns `poisoned=true` (with `moves` cleared) if ANY child hits `LabelUse::DropPoison` so callers
+/// never write or train on poisoned policy targets (`LAWS D24b`).
+pub fn label_root_q(se: &mut Searcher, nn: &Nnue, child: &Board) -> RootQResult {
+    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let mut moves: Vec<(u16, i16)> = Vec::new();
+    let mut nodes = 0u64;
+    let mut proven_moves = 0usize;
+    let mut poisoned = false;
+    let mut reasons = Vec::new();
+    let ms = child.legal_moves();
+    for m in ms.iter() {
+        if m.is_pass() {
+            continue;
+        }
+        let nc = child.make(m);
+        if !seen.insert((nc.occ[0], nc.occ[1])) {
+            continue;
+        }
+        let lab = label_position(se, nn, nc.occ[0], nc.occ[1], nc.turn);
+        nodes += lab.nodes;
+        reasons.push(lab.reason);
+        let q = match lab.use_ {
+            LabelUse::DropPoison => {
+                poisoned = true;
+                moves.clear();
+                break;
+            }
+            LabelUse::ProvenMate => {
+                proven_moves += 1;
+                let s = if lab.score > 0 { 29_000 } else { -29_000 };
+                (-s).clamp(-30_000, 30_000) as i16
+            }
+            LabelUse::Keep | LabelUse::SkipTooEasy => (-lab.score).clamp(-30_000, 30_000) as i16,
+        };
+        moves.push((crate::data::pack12(m.from as i16, m.to, m.is_clone(), false), q));
+    }
+    if !poisoned && moves.is_empty() {
+        moves.push((0xFFF, 0));
+    }
+    RootQResult { moves, nodes, proven_moves, poisoned, reasons }
+}
+
+/// Serialize a root-Q frame (`pol3_train::load_rootq_items` binary layout, 4-byte padded).
+pub fn rootq_frame_bytes(parent: &Board, child: &Board, moves: &[(u16, i16)]) -> Vec<u8> {
+    let mut body = Vec::with_capacity(40 + moves.len() * 4);
+    body.extend_from_slice(&parent.occ[0].to_le_bytes());
+    body.extend_from_slice(&parent.occ[1].to_le_bytes());
+    body.extend_from_slice(&child.occ[0].to_le_bytes());
+    body.extend_from_slice(&child.occ[1].to_le_bytes());
+    body.push(parent.turn);
+    body.push(child.turn);
+    body.extend_from_slice(&(moves.len() as u16).to_le_bytes());
+    for &(m, q) in moves {
+        body.extend_from_slice(&m.to_le_bytes());
+        body.extend_from_slice(&q.to_le_bytes());
+    }
+    while body.len() % 4 != 0 {
+        body.push(0);
+    }
+    let mut out = Vec::with_capacity(body.len() + 4);
+    out.extend_from_slice(&(body.len() as u32).to_le_bytes());
+    out.extend_from_slice(&body);
+    out
 }
 
 #[cfg(test)]
@@ -1186,5 +1353,59 @@ mod tests {
             decide(&traj, 500, Some(30), KS, KT, 2),
             Some((Action::Converged, 2, "R1_quiet"))
         );
+    }
+
+    #[test]
+    fn hot_ecache_cold_tt_matches_full_reset() {
+        titanium::search::set_fut_sn(false);
+        let nn = Nnue::bundled_static();
+        let mut se_keep = new_label_searcher(Some(nn), LABEL_TT_BITS);
+        let mut se_full = new_label_searcher(Some(nn), LABEL_TT_BITS);
+        let mut b = Board::start();
+        for _ in 0..3 {
+            se_full.reset_for_new_game();
+            let b_full = label_position(&mut se_full, nn, b.occ[0], b.occ[1], b.turn);
+            let a_keep = label_position(&mut se_keep, nn, b.occ[0], b.occ[1], b.turn);
+            assert_eq!(
+                (a_keep.score, a_keep.depth, a_keep.nodes, a_keep.reason, a_keep.best, a_keep.use_),
+                (b_full.score, b_full.depth, b_full.nodes, b_full.reason, b_full.best, b_full.use_)
+            );
+            let mv = a_keep.best.expect("legal move from start");
+            b = b.make(mv);
+        }
+    }
+
+    #[test]
+    fn rootq_frame_roundtrip_and_non_poison() {
+        titanium::search::set_fut_sn(false);
+        let nn = Nnue::bundled_static();
+        let mut se = new_label_searcher(Some(nn), LABEL_TT_BITS);
+        let b = Board::start();
+        let rq = label_root_q(&mut se, nn, &b);
+        assert!(!rq.poisoned, "startpos must not poison");
+        assert!(!rq.moves.is_empty(), "startpos must produce root-Q moves");
+        assert!(rq.nodes > 0);
+        let frame = rootq_frame_bytes(&b, &b, &rq.moves);
+        let len = u32::from_le_bytes(frame[0..4].try_into().unwrap()) as usize;
+        assert_eq!(len % 4, 0);
+        assert_eq!(frame.len(), 4 + len);
+        assert_eq!(u16::from_le_bytes(frame[38..40].try_into().unwrap()) as usize, rq.moves.len());
+    }
+
+    #[test]
+    fn exact_mate_in_1_and_terminal_are_proven_not_poison() {
+        titanium::search::set_fut_sn(false);
+        let nn = Nnue::bundled_static();
+        let mut se = new_label_searcher(Some(nn), LABEL_TT_BITS);
+
+        // Immediate Botzone terminal (white has 0 stones, black to move has 1 stone).
+        let term = label_position(&mut se, nn, 1u64, 0u64, 0);
+        assert_eq!(term.use_, LabelUse::ProvenMate);
+        assert_eq!(term.reason, "terminal_win");
+
+        // Mate-in-1 (black has a1, white has c1, white to move clones/jumps to b1 wiping out black).
+        let m1 = label_position(&mut se, nn, 1u64 << 0, 1u64 << 2, 1);
+        assert_eq!(m1.use_, LabelUse::ProvenMate, "expected ProvenMate, got {:?} ({})", m1.use_, m1.reason);
+        assert_eq!(m1.reason, "mate_proven_d1");
     }
 }
