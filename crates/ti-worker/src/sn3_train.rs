@@ -8,8 +8,9 @@
 //!   ti train sn3 --pairs <frontier.bin> --trunk <t5b4p_routea.tnn> --out <dir> [...]
 //!   ti train sn3 ... --qat --init-weights <phase1.bin>
 
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::sync::Arc;
+use flate2::read::GzDecoder;
 
 use bullet_compiler::tensor::TValue;
 use bullet_gpu::runtime::{Device, Gpu};
@@ -49,22 +50,39 @@ fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))
 }
 
-/// Stream one or comma-separated frontier part files (`REC = 72` B aligned) with global stride.
+/// Uncompressed byte length of a file (for `.gz`, reads trailing ISIZE header; caller checks EOF at read).
+fn part_uncompressed_len(p: &str, is_gz: bool) -> Result<usize, String> {
+    if !is_gz {
+        return Ok(std::fs::metadata(p).map_err(|e| format!("{p}: {e}"))?.len() as usize);
+    }
+    let mut f = std::fs::File::open(p).map_err(|e| format!("{p}: {e}"))?;
+    let gz_len = f.metadata().map_err(|e| format!("{p}: {e}"))?.len();
+    if gz_len < 18 {
+        return Err(format!("{p}: truncated gzip ({gz_len} B)"));
+    }
+    f.seek(SeekFrom::End(-4)).map_err(|e| format!("{p}: {e}"))?;
+    let mut b = [0u8; 4];
+    f.read_exact(&mut b).map_err(|e| format!("{p}: {e}"))?;
+    Ok(u32::from_le_bytes(b) as usize)
+}
+
+/// Stream one or comma-separated frontier part files (`REC = 72` B aligned, `.bin` or `.bin.gz`) with global stride.
 pub fn load_items(path: &str, max_n: usize, fallback_every: usize) -> Result<Vec<Sn3Item>, String> {
     let paths: Vec<&str> = path.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     if paths.is_empty() {
         return Err("--pairs path empty".into());
     }
-    let mut part_recs: Vec<(&str, usize)> = Vec::with_capacity(paths.len());
+    let mut part_recs: Vec<(&str, usize, bool)> = Vec::with_capacity(paths.len());
     let mut total = 0usize;
     for p in paths {
-        let len = std::fs::metadata(p).map_err(|e| format!("{p}: {e}"))?.len() as usize;
+        let is_gz = p.ends_with(".gz");
+        let len = part_uncompressed_len(p, is_gz)?;
         if len % REC != 0 {
             return Err(format!("{p}: length {len} not a multiple of {REC}"));
         }
         let n = len / REC;
         total += n;
-        part_recs.push((p, n));
+        part_recs.push((p, n, is_gz));
     }
     let stride = (total / max_n.max(1)).max(1);
     let base_n = if total == 0 { 0 } else { (total - 1) / stride + 1 };
@@ -80,9 +98,10 @@ pub fn load_items(path: &str, max_n: usize, fallback_every: usize) -> Result<Vec
     let mut global_idx = 0usize;
     let mut next_pick = 0usize;
     let mut rec = [0u8; REC];
-    for (p, n) in part_recs {
+    for (p, n, is_gz) in part_recs {
         let f = std::fs::File::open(p).map_err(|e| format!("{p}: {e}"))?;
-        let mut r = BufReader::with_capacity(4 << 20, f);
+        let br = BufReader::with_capacity(4 << 20, f);
+        let mut r: Box<dyn Read> = if is_gz { Box::new(GzDecoder::new(br)) } else { Box::new(br) };
         for _ in 0..n {
             r.read_exact(&mut rec).map_err(|e| format!("{p}: {e}"))?;
             if global_idx == next_pick {
@@ -105,6 +124,10 @@ pub fn load_items(path: &str, max_n: usize, fallback_every: usize) -> Result<Vec
                 next_pick += stride;
             }
             global_idx += 1;
+        }
+        let mut extra = [0u8; 1];
+        if r.read(&mut extra).map_err(|e| format!("{p}: {e}"))? != 0 {
+            return Err(format!("{p}: trailing bytes after expected {n} records (file >= 4GiB?)"));
         }
     }
     Ok(out)
@@ -683,6 +706,7 @@ mod tests {
 
     #[test]
     fn sn3_multipart_load_matches_single() {
+        use std::io::Write as _;
         let dir = std::env::temp_dir().join("sn3_multipart_test");
         let _ = std::fs::create_dir_all(&dir);
         let mut all_bytes = Vec::new();
@@ -692,17 +716,27 @@ mod tests {
         let f_all = dir.join("all.bin");
         let f_p0 = dir.join("p0.bin");
         let f_p1 = dir.join("p1.bin");
+        let f_p1_gz = dir.join("p1.bin.gz");
         std::fs::write(&f_all, &all_bytes).unwrap();
         std::fs::write(&f_p0, &all_bytes[..25 * REC]).unwrap();
         std::fs::write(&f_p1, &all_bytes[25 * REC..]).unwrap();
-        let multi = format!("{},{}", f_p0.display(), f_p1.display());
-        for max_n in [100usize, 10usize] {
-            let a = load_items(f_all.to_str().unwrap(), max_n, 8).unwrap();
-            let b = load_items(&multi, max_n, 8).unwrap();
-            assert_eq!(a.len(), b.len());
-            for (x, y) in a.iter().zip(b.iter()) {
-                assert_eq!((x.p0, x.p1, x.pblk, x.pturn, x.c0, x.c1, x.cblk, x.cturn, x.cp.to_bits(), x.fallback),
-                           (y.p0, y.p1, y.pblk, y.pturn, y.c0, y.c1, y.cblk, y.cturn, y.cp.to_bits(), y.fallback));
+        {
+            let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+            gz.write_all(&all_bytes[25 * REC..]).unwrap();
+            std::fs::write(&f_p1_gz, gz.finish().unwrap()).unwrap();
+        }
+        for multi in [
+            format!("{},{}", f_p0.display(), f_p1.display()),
+            format!("{},{}", f_p0.display(), f_p1_gz.display()),
+        ] {
+            for max_n in [100usize, 10usize] {
+                let a = load_items(f_all.to_str().unwrap(), max_n, 8).unwrap();
+                let b = load_items(&multi, max_n, 8).unwrap();
+                assert_eq!(a.len(), b.len());
+                for (x, y) in a.iter().zip(b.iter()) {
+                    assert_eq!((x.p0, x.p1, x.pblk, x.pturn, x.c0, x.c1, x.cblk, x.cturn, x.cp.to_bits(), x.fallback),
+                               (y.p0, y.p1, y.pblk, y.pturn, y.c0, y.c1, y.cblk, y.cturn, y.cp.to_bits(), y.fallback));
+                }
             }
         }
         let _ = std::fs::remove_dir_all(&dir);
