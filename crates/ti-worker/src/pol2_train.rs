@@ -176,7 +176,7 @@ impl bullet_trainer::reader::DataReader<PolItem> for PolReader {
             for chunk in idx.chunks(8192) {
                 buf.clear();
                 buf.extend(chunk.iter().map(|&i| self.rows[i]));
-                if !f(&buf) {
+                if f(&buf) {
                     return;
                 }
             }

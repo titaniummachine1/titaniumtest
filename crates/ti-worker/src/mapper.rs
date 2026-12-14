@@ -151,7 +151,7 @@ mod tests {
         let full = (1u64 << 49) - 1;
         let a = next() & next() & full;
         let b = next() & next() & full & !a;
-        Rec { occ0: a, occ1: b, outcome: 0.5, cp: 0.0, wsum: 1.0, p3: 0.0, cp5k: 0.0, zx: 0, stm: (next() & 1) as u8, teacher_kind: 0, proof_kind: 0, relabel_src: 0, ti_clash: 0 }
+        Rec { occ0: a, occ1: b, outcome: 0.5, cp: 0.0, wsum: 1.0, p3: 0.0, cp5k: 0.0, zx: 0, stm: (next() & 1) as u8, teacher_kind: 0, proof_kind: 0, relabel_src: 0, ti_clash: 0, best_mv: 0, played_mv: 0, }
     }
 
     #[test]

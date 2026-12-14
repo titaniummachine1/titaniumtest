@@ -3219,6 +3219,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn packed_mv_d4_transform_matches_board() {
+        use crate::data::{pack12, unpack12};
+        // clone dest 5 (r0,c5): mode2 (180deg) -> (6,1)=43; mode1 (c,6-r) -> (5,6)=41
+        let c = pack12(-1, 5, true, false);
+        assert_eq!(transform_packed_mv(c, 2), pack12(-1, 43, true, false));
+        assert_eq!(transform_packed_mv(c, 1), pack12(-1, 41, true, false));
+        // jump 3 (0,3) -> 10 (1,3): mode1 -> from (3,6)=27, to (3,5)=26
+        let j = pack12(3, 10, false, false);
+        assert_eq!(transform_packed_mv(j, 1), pack12(27, 26, false, false));
+        // pass and unset pass through all modes
+        for m in 0..8 {
+            assert_eq!(transform_packed_mv(0xFFF, m), 0xFFF);
+            assert_eq!(transform_packed_mv(0, m), 0);
+        }
+        // roundtrip: unpack codes
+        assert_eq!(unpack12(pack12(-1, 7, true, false)), (-1, 7, true, false));
+        assert_eq!(unpack12(pack12(9, 20, false, false)), (9, 20, false, false));
+        assert_eq!(unpack12(0xFFF), (63, 63, false, true));
+        assert_eq!(crate::data::pack_uai12("a1b2"), pack12(-1, 8, true, false));
+        assert_eq!(crate::data::pack_uai12("a1a2"), pack12(-1, 7, true, false));
+    }
+
+    #[test]
     fn legacy_ltc_labels_blocked_without_override() {
         assert!(legacy_labels_blocked(1, &None, false));
         assert!(legacy_labels_blocked(250, &None, false));
@@ -3257,7 +3280,7 @@ mod tests {
 
     fn rec(b: &Board, outcome: f32) -> Rec {
         let (me, op) = (b.occ[b.turn as usize], b.occ[1 - b.turn as usize]);
-        Rec { occ0: me, occ1: op, outcome, cp: 0.0, wsum: 1.0, p3: 0.5, cp5k: 0.0, zx: 0, stm: 0, teacher_kind: 1, proof_kind: 0, relabel_src: 0, ti_clash: 0 }
+        Rec { occ0: me, occ1: op, outcome, cp: 0.0, wsum: 1.0, p3: 0.5, cp5k: 0.0, zx: 0, stm: 0, teacher_kind: 1, proof_kind: 0, relabel_src: 0, ti_clash: 0, best_mv: 0, played_mv: 0, }
     }
 
     #[test]

@@ -1019,7 +1019,7 @@ mod tests {
     use super::*;
     #[test]
     fn rec_roundtrip() {
-        let r = Rec { occ0: 0x1234_5678_9abc_def0, occ1: 7, outcome: 0.5, cp: -123.5, wsum: 2.0, p3: 0.25, cp5k: 9.0, zx: -31990, stm: 1, teacher_kind: 2, proof_kind: 3, relabel_src: 2, ti_clash: 1 };
+        let r = Rec { occ0: 0x1234_5678_9abc_def0, occ1: 7, outcome: 0.5, cp: -123.5, wsum: 2.0, p3: 0.25, cp5k: 9.0, zx: -31990, stm: 1, teacher_kind: 2, proof_kind: 3, relabel_src: 2, ti_clash: 1, best_mv: 0, played_mv: 0, };
         assert_eq!(Rec::from_bytes(&r.to_bytes()), r);
     }
     #[test]
@@ -1062,6 +1062,8 @@ mod tests {
             proof_kind: 0,
             relabel_src: 0,
             ti_clash: 0,
+            best_mv: 0,
+            played_mv: 0,
         };
         let a_recs = vec![
             mk_rec(40, 10.0), mk_rec(42, 20.0), mk_rec(44, 30.0), mk_rec(43, 40.0), mk_rec(41, 50.0),
@@ -1135,7 +1137,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let b0 = titanium::Board::start().make(titanium::Move { from: 0, to: 1 });
         let b1 = titanium::Board::start().make(titanium::Move { from: 48, to: 47 });
-        let mut r_unproven = Rec { occ0: b0.occ[0], occ1: b0.occ[1], outcome: 0.5, cp: 99990.0, wsum: 1.0, p3: 0.0, cp5k: 0.0, zx: 0, stm: b0.turn, teacher_kind: 2, proof_kind: 0, relabel_src: 200, ti_clash: 0 };
+        let mut r_unproven = Rec { occ0: b0.occ[0], occ1: b0.occ[1], outcome: 0.5, cp: 99990.0, wsum: 1.0, p3: 0.0, cp5k: 0.0, zx: 0, stm: b0.turn, teacher_kind: 2, proof_kind: 0, relabel_src: 200, ti_clash: 0, best_mv: 0, played_mv: 0, };
         let mut r_p1 = r_unproven;
         r_p1.proof_kind = 1;
         let mut r_p6 = r_unproven;

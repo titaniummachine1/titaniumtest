@@ -159,7 +159,7 @@ impl bullet_trainer::reader::DataReader<PolItem> for Pol3Reader {
             for chunk in idx.chunks(8192) {
                 buf.clear();
                 buf.extend(chunk.iter().map(|&i| self.rows[i]));
-                if !f(&buf) {
+                if f(&buf) {
                     return;
                 }
             }
@@ -479,8 +479,30 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         i = j;
     }
+    // LAWS D18/D2378: FULL 8x D4 wave per epoch for orientation-sensitive heads.
+    // Expand train items to all 8 orientations once (reader shuffles per pass);
+    // val stays canonical/unexpanded. Move squares map via mapper::MAPS; clone
+    // sentinel from=-1 and scalar features (flips/holes/cheb) are invariant.
+    let expand_d4 = |rows: &[PolItem]| -> Vec<PolItem> {
+        let mut out = Vec::with_capacity(rows.len() * 8);
+        for r in rows {
+            for mode in 0..8 {
+                let map = &crate::mapper::MAPS[mode];
+                out.push(PolItem {
+                    occ0: crate::geom::transform_bb(r.occ0, mode),
+                    occ1: crate::geom::transform_bb(r.occ1, mode),
+                    blk: crate::geom::transform_bb(r.blk, mode),
+                    from: if r.from >= 0 { map[r.from as usize] as i16 } else { -1 },
+                    to: map[r.to as usize],
+                    ..*r
+                });
+            }
+        }
+        out
+    };
+    let train_rows = expand_d4(&train_rows);
     let n_train = train_rows.len();
-    println!("[pol3] {} items (train {} val {}) sh_grid={} qat={} experiment={:?}", all.len(), n_train, val_rows.len(), sh_grid, qat_mode, experiment);
+    println!("[pol3] {} items (train {} after 8x D4 wave, val {}) sh_grid={} qat={} experiment={:?}", all.len(), n_train, val_rows.len(), sh_grid, qat_mode, experiment);
     let init_w: Option<Pol3W> = if qat_mode {
         Some(load_w(&f("--init-weights").ok_or("--qat needs --init-weights <bin>")?)?)
     } else {
