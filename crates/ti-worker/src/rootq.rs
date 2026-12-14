@@ -1,7 +1,7 @@
 //! Canonical in-process armD Root-Q labeler (D2380 + D2391): for each stratified
 //! `(parent -> child)` transition from `.tdat` + `.chains`, score every unique legal
 //! resulting move at `child` via `crate::armlabel::label_root_q` (SmallNet child-prune
-//! OFF, pinned label knobs, cold-TT + hot-EvalCache `2^20`), emitting `rootq.bin` frames
+//! OFF, pinned label knobs, cold-TT + hot-EvalCache `2^22`), emitting `rootq.bin` frames
 //! compatible with `pol3_train::load_rootq_items`. Any `LabelUse::DropPoison` child move
 //! drops the entire frame cleanly so poisoned targets never enter Policy3 training.
 //!

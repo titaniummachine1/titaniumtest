@@ -28,7 +28,7 @@
 //! DETERMINISM CONTRACT (D2162 + D2299 + D2391): Cold-TT + HOT-EvalCache by default.
 //! Every labeled position clears TT/killers/history (`reset_cold_search_keep_ecache`,
 //! eliminating parent->child echo bias) while keeping the deterministic static EvalCache
-//! HOT (2^20 entries/thread, cleared automatically on `set_nnue()`). Never cache mutable
+//! HOT (2^22 entries/thread, cleared automatically on `set_nnue()`). Never cache mutable
 //! search bounds across positions.
 
 use std::collections::HashSet;
@@ -37,8 +37,8 @@ use titanium::nnue::Nnue;
 use titanium::search::{evaluate, Searcher, SearchLimits, StopReason};
 use titanium::{Board, Move, MoveList};
 
-/// Canonical labeler EvalCache size: 2^20 entries (~16 MB/thread) kept HOT across same-net positions (D2391).
-pub const LABEL_ECACHE_BITS: usize = 20;
+/// Canonical labeler EvalCache size: 2^22 entries (32 MB/thread, matching live engine) kept HOT across same-net positions (D2391).
+pub const LABEL_ECACHE_BITS: usize = 22;
 /// Canonical labeler cold TT size: 2^17 entries (~2.2 MB/thread), wiped before every position (D2299).
 pub const LABEL_TT_BITS: usize = 17;
 /// Default root-Q stratification thresholds (D2382): skip endgames / low-branching positions.
