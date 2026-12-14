@@ -44,6 +44,10 @@ pub struct PolItem {
     pub fallback: bool,
     /// true when target dest lies inside dirty = box1(parent XOR child) (false for fallback rows' dests is meaningless; fallback=true set instead)
     pub dest_dirty: bool,
+    /// Soft target probability (root-q pi* or hard 1/0); mapper BCE uses this in pol3.
+    pub soft: f32,
+    /// Per-item loss weight (hard: 8 for target movers / 1 else; root-q soft: 1).
+    pub wt: f32,
 }
 
 fn sq_xy(sq: u8) -> (i32, i32) {
@@ -110,6 +114,8 @@ pub fn items_for_parent(b: &Board, parent: Option<&Board>, pv0: &str, pos_id: u3
             target,
             fallback,
             dest_dirty: (dirty >> to) & 1 == 1,
+            soft: if target { 1.0 } else { 0.0 },
+            wt: if target { 8.0 } else { 1.0 },
         });
         let _ = me;
     }

@@ -211,8 +211,8 @@ fn build_graph(qat_s: Option<f32>, lut: Arc<Vec<f32>>) -> (ModelInputsMapper<Pol
             distoh.fill(0.0);
             distoh[r.cheb.min(6) as usize] = 1.0;
             jf[0] = if r.is_jump { 1.0 } else { 0.0 };
-            target[0] = if r.target { 1.0 } else { 0.0 };
-            wt[0] = if r.target { 8.0 } else { 1.0 };
+            target[0] = r.soft;
+            wt[0] = r.wt;
         },
     );
     let defn = ModelDefinition::build(&inputs, move |b, (((((((((ed, es), odoh), osoh), cheap), flipoh), distoh), jf), target), wt)| {
@@ -398,6 +398,187 @@ pub fn ordering_metrics_split(w: &Pol3W, lut: &[f32], items: &[PolItem]) -> [(f6
     ]
 }
 
+/// Root-Q soft items from `ti train root-q` frames: per position, pi* = softmax((Q-Qmax)/tau).
+pub fn load_rootq_items(path: &str, tau: f32, max_pos: usize) -> Result<Vec<PolItem>, String> {
+    use std::io::Read as _;
+    let mut f = std::fs::File::open(path).map_err(|e| format!("{path}: {e}"))?;
+    let mut data = Vec::new();
+    f.read_to_end(&mut data).map_err(|e| e.to_string())?;
+    let mut items = Vec::new();
+    let mut p = 0usize;
+    let mut pos_id = 0u32;
+    while p + 4 <= data.len() {
+        let len = u32::from_le_bytes(data[p..p + 4].try_into().unwrap()) as usize;
+        let body = &data[p + 4..p + 4 + len];
+        p += 4 + len;
+        if body.len() < 36 {
+            continue;
+        }
+        let u64at = |o: usize| u64::from_le_bytes(body[o..o + 8].try_into().unwrap());
+        let (p0, p1, c0, c1) = (u64at(0), u64at(8), u64at(16), u64at(24));
+        let (pt, ct) = (body[32], body[33]);
+        let n = u16::from_le_bytes(body[34..36].try_into().unwrap()) as usize;
+        let fallback = p0 == c0 && p1 == c1 && pt == ct;
+        let parent = Board::from_occ(p0, p1, 0, pt);
+        let child = Board::from_occ(c0, c1, 0, ct);
+        let changed = (c0 ^ p0) | (c1 ^ p1);
+        let dirty = box1(changed);
+        let mut qlist: Vec<(u16, i32)> = Vec::new();
+        for i in 0..n {
+            let o = 36 + i * 4;
+            if o + 4 > body.len() {
+                break;
+            }
+            let mv = u16::from_le_bytes(body[o..o + 2].try_into().unwrap());
+            let q = i16::from_le_bytes(body[o + 2..o + 4].try_into().unwrap()) as i32;
+            if mv != 0xFFF {
+                qlist.push((mv, q));
+            }
+        }
+        if qlist.is_empty() {
+            continue;
+        }
+        let qmax = qlist.iter().map(|&(_, q)| q).max().unwrap();
+        let weights: Vec<f64> = qlist.iter().map(|&(_, q)| ((q - qmax) as f32 / tau).exp() as f64).collect();
+        let z: f64 = weights.iter().sum();
+        if !(z > 0.0) {
+            continue;
+        }
+        let empty = parent.empty();
+        let opp = parent.occ[(pt ^ 1) as usize];
+        for (i, &(mv, _q)) in qlist.iter().enumerate() {
+            let (from, to, is_clone, _pass) = crate::data::unpack12(mv);
+            if to >= 49 {
+                continue;
+            }
+            let flips = (box1(1u64 << to) & opp).count_ones() as u8;
+            let from_holes = if is_clone || from < 0 { 0 } else { (box1(1u64 << from.max(0) as u8) & empty).count_ones() as u8 };
+            let (fr, fc) = if from >= 0 { ((from / 7) as i32, (from % 7) as i32) } else { (0, 0) };
+            let (tr, tc) = ((to / 7) as i32, (to % 7) as i32);
+            let cheb = if from >= 0 { (fr - tr).abs().max(fc - tc).abs() as u8 } else { 1 };
+            items.push(PolItem {
+                pos_id,
+                occ0: p0,
+                occ1: p1,
+                blk: 0,
+                turn: pt,
+                from: if is_clone { -1 } else { from },
+                to,
+                is_jump: !is_clone,
+                flips,
+                from_holes,
+                dest_holes: (box1(1u64 << to) & empty).count_ones() as u8,
+                cheb,
+                recapture: flips,
+                target: weights[i] == weights.iter().cloned().fold(0f64, f64::max),
+                fallback,
+                dest_dirty: (dirty >> to) & 1 == 1,
+                soft: (weights[i] / z) as f32,
+                wt: 1.0,
+            });
+        }
+        let _ = child;
+        pos_id += 1;
+        if pos_id as usize >= max_pos {
+            break;
+        }
+    }
+    Ok(items)
+}
+
+/// Hard-label items from reconverted `.tdat` + `.chains`: position = row, parent = previous
+/// row in chain (dirty exact), target = row.best_mv. Unset-best rows skipped.
+pub fn load_tdat_items(stem: &str, max_pos: usize) -> Result<Vec<PolItem>, String> {
+    let tdat_path = if stem.ends_with(".tdat") { stem.to_string() } else { format!("{stem}.tdat") };
+    let chains_path = format!("{}.chains", stem.trim_end_matches(".tdat"));
+    let mut f = std::fs::File::open(&tdat_path).map_err(|e| format!("{tdat_path}: {e}"))?;
+    let total = (f.metadata().map_err(|e| e.to_string())?.len() / 48) as usize;
+    let mut rows: Vec<(u64, u64, u8, u16)> = Vec::with_capacity(total.min(max_pos + 1));
+    {
+        use std::io::Read as _;
+        let mut buf = vec![0u8; 48 * 65536];
+        let mut left = total;
+        while left > 0 {
+            let n = left.min(65536);
+            f.read_exact(&mut buf[..n * 48]).map_err(|e| e.to_string())?;
+            for c in buf[..n * 48].chunks_exact(48) {
+                let moves24 = u32::from_le_bytes([c[45], c[46], c[47], 0]);
+                rows.push((
+                    u64::from_le_bytes(c[0..8].try_into().unwrap()),
+                    u64::from_le_bytes(c[8..16].try_into().unwrap()),
+                    c[40],
+                    (moves24 & 0xFFF) as u16,
+                ));
+            }
+            left -= n;
+            if rows.len() > max_pos + 65536 {
+                break;
+            }
+        }
+    }
+    let chains = if std::path::Path::new(&chains_path).exists() {
+        crate::gamedata::read_chains(&chains_path)?.1
+    } else {
+        vec![]
+    };
+    let sqname = |sq: u8| -> String {
+        let c = (b'a' + sq % 7) as char;
+        let r = (b'1' + sq / 7) as char;
+        format!("{c}{r}")
+    };
+    let mut items = Vec::new();
+    let mut pos_id = 0u32;
+    let mut emit = |idx: usize, parent_idx: Option<usize>, pos_id: u32, items: &mut Vec<PolItem>| {
+        let (o0, o1, stm, best) = rows[idx];
+        if best == 0 {
+            return;
+        }
+        let b = Board::from_occ(o0, o1, 0, stm);
+        let pv0 = if best == 0xFFF {
+            "pass".to_string()
+        } else {
+            let (from, to, is_clone, _) = crate::data::unpack12(best);
+            if is_clone {
+                // any adjacent friendly source (items_for matches clone by dest)
+                let src = (box1(1u64 << to) & b.occ[stm as usize]).trailing_zeros() as u8;
+                format!("{}{}", sqname(src), sqname(to))
+            } else {
+                format!("{}{}", sqname(from as u8), sqname(to))
+            }
+        };
+        let parent = parent_idx.map(|pi| {
+            let (po0, po1, pst) = (rows[pi].0, rows[pi].1, rows[pi].2);
+            Board::from_occ(po0, po1, 0, pst)
+        });
+        crate::pol2_train::items_for_parent(&b, parent.as_ref(), &pv0, pos_id, items);
+    };
+    if chains.is_empty() {
+        for i in 0..rows.len().min(max_pos) {
+            emit(i, None, pos_id, &mut items);
+            pos_id += 1;
+        }
+    } else {
+        'outer: for ch in &chains {
+            let start = ch.start as usize;
+            for k in 0..ch.len as usize {
+                let idx = start + k;
+                if idx >= rows.len() {
+                    break 'outer;
+                }
+                emit(idx, if k > 0 { Some(idx - 1) } else { None }, pos_id, &mut items);
+                pos_id += 1;
+                if pos_id as usize >= max_pos {
+                    break 'outer;
+                }
+            }
+        }
+    }
+    if items.is_empty() {
+        return Err("no tdat items (best_mv unset on all sampled rows?)".into());
+    }
+    Ok(items)
+}
+
 pub fn ordering_metrics(w: &Pol3W, lut: &[f32], items: &[PolItem]) -> (f64, f64, f64) {
     let (mut t1, mut t3, mut rr, mut npos) = (0u64, 0u64, 0f64, 0u64);
     let mut i = 0usize;
@@ -458,7 +639,7 @@ pub fn export_tpol9(w: &Pol3W, inv_grid: f32) -> Vec<u8> {
 
 pub fn run(args: &[String]) -> Result<(), String> {
     let f = |n: &str| crate::flag_str(args, n);
-    let games_s = f("--games").ok_or("--games <jsonl,jsonl> required")?;
+    let games_s = f("--games").unwrap_or_default();
     let trunk_path = f("--trunk").ok_or("--trunk <t5b4p_routea.tnn> required")?;
     let out = f("--out").ok_or("--out <dir> required")?;
     let experiment = f("--experiment");
@@ -503,21 +684,76 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let inv_grid = 1.0 / (1u32 << sh_grid) as f32;
     let lut = Arc::new(trunk.lut.clone());
     let paths: Vec<String> = games_s.split(',').map(|s| s.trim().to_string()).collect();
-    let all = load_items(&paths, max_pos)?;
-    let (mut train_rows, mut val_rows) = (Vec::new(), Vec::new());
-    let mut i = 0usize;
-    while i < all.len() {
-        let mut j = i + 1;
-        while j < all.len() && all[j].pos_id == all[i].pos_id {
-            j += 1;
+    let all_games = if paths.iter().any(|p| !p.is_empty()) { load_items(&paths, max_pos)? } else { Vec::new() };
+    let tau = crate::flag_f64(args, "--tau").unwrap_or(30.0) as f32;
+    let rootq_items: Vec<PolItem> = match f("--rootq") {
+        Some(p) => load_rootq_items(&p, tau, max_pos)?,
+        None => Vec::new(),
+    };
+    let tdat_items: Vec<PolItem> = match f("--tdat") {
+        Some(stem) => load_tdat_items(&stem, max_pos)?,
+        None => Vec::new(),
+    };
+    // Stage-B blend: hard pool (games+tdat) split by pos%10; root-q train copies duplicated
+    // to hit --rootq-mix effective share (default 0.3) so soft pi* is not diluted ~23:1.
+    let rootq_mix = crate::flag_f64(args, "--rootq-mix").unwrap_or(0.3);
+    let (mut hard_train, mut hard_val): (Vec<PolItem>, Vec<PolItem>) = (Vec::new(), Vec::new());
+    for (src, dst) in [(&all_games, 0), (&tdat_items, 1)] {
+        let _ = dst;
+        let mut i = 0usize;
+        while i < src.len() {
+            let mut j = i + 1;
+            while j < src.len() && src[j].pos_id == src[i].pos_id {
+                j += 1;
+            }
+            if (src[i].pos_id % 10) == 0 {
+                hard_val.extend_from_slice(&src[i..j]);
+            } else {
+                hard_train.extend_from_slice(&src[i..j]);
+            }
+            i = j;
         }
-        if (all[i].pos_id % 10) == 0 {
-            val_rows.extend_from_slice(&all[i..j]);
-        } else {
-            train_rows.extend_from_slice(&all[i..j]);
-        }
-        i = j;
     }
+    let (mut rq_train, mut rq_val): (Vec<PolItem>, Vec<PolItem>) = (Vec::new(), Vec::new());
+    {
+        let mut i = 0usize;
+        while i < rootq_items.len() {
+            let mut j = i + 1;
+            while j < rootq_items.len() && rootq_items[j].pos_id == rootq_items[i].pos_id {
+                j += 1;
+            }
+            if (rootq_items[i].pos_id % 10) == 0 {
+                rq_val.extend_from_slice(&rootq_items[i..j]);
+            } else {
+                rq_train.extend_from_slice(&rootq_items[i..j]);
+            }
+            i = j;
+        }
+    }
+    let repeat: usize = if !rq_train.is_empty() && !hard_train.is_empty() && rootq_mix > 0.0 && rootq_mix < 1.0 {
+        let target = rootq_mix / (1.0 - rootq_mix) * hard_train.len() as f64 / rq_train.len().max(1) as f64;
+        (target.ceil() as usize).clamp(1, 50)
+    } else {
+        1
+    };
+    eprintln!("[pol3] blend: hard train {} val {}, rootq train {} (x{} dup) val {}, mix={rootq_mix} tau={tau}", hard_train.len(), hard_val.len(), rq_train.len(), repeat, rq_val.len());
+    let all: Vec<PolItem> = {
+        let mut v: Vec<PolItem> = hard_train.clone();
+        for copy in 0..repeat {
+            for it in &rq_train {
+                let mut c = *it;
+                c.pos_id = c.pos_id.wrapping_add((copy as u32).wrapping_mul(10_000_000));
+                v.push(c);
+            }
+        }
+        v
+    };
+    let _ = &all_games;
+    let _ = &tdat_items;
+    let n_all = all.len();
+    let train_rows: Vec<PolItem> = all;
+    let mut val_rows: Vec<PolItem> = hard_val;
+    val_rows.extend(rq_val);
     // LAWS D18/D2378: FULL 8x D4 wave per epoch for orientation-sensitive heads.
     // Expand train items to all 8 orientations once (reader shuffles per pass);
     // val stays canonical/unexpanded. Move squares map via mapper::MAPS; clone
@@ -541,7 +777,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     let train_rows = expand_d4(&train_rows);
     let n_train = train_rows.len();
-    println!("[pol3] {} items (train {} after 8x D4 wave, val {}) sh_grid={} qat={} experiment={:?}", all.len(), n_train, val_rows.len(), sh_grid, qat_mode, experiment);
+    println!("[pol3] {} items (train {} after 8x D4 wave, val {}) sh_grid={} qat={} experiment={:?}", n_all, n_train, val_rows.len(), sh_grid, qat_mode, experiment);
     let init_w: Option<Pol3W> = if qat_mode {
         Some(load_w(&f("--init-weights").ok_or("--qat needs --init-weights <bin>")?)?)
     } else {
@@ -626,7 +862,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let p = format!("{out}/policy3.tpol9");
         std::fs::write(&p, &tpol).map_err(|e| e.to_string())?;
         println!("[pol3] wrote {p} ({} B) sha256 {}", tpol.len(), crate::hash::file_label(&p));
-        let prov = format!("arch TPOL9 items {} train {} val {}\nval top1 {t1:.3} top3 {t3:.3} mrr {mrr:.5}\nsh_grid {sh_grid} inv_grid {inv_grid}\nexperiment {}\n", all.len(), n_train, val_rows.len(), experiment.as_deref().unwrap_or("none"));
+        let prov = format!("arch TPOL9 items {} train {} val {}\nval top1 {t1:.3} top3 {t3:.3} mrr {mrr:.5}\nsh_grid {sh_grid} inv_grid {inv_grid}\nexperiment {}\n", n_all, n_train, val_rows.len(), experiment.as_deref().unwrap_or("none"));
         std::fs::write(format!("{p}.prov"), prov).map_err(|e| e.to_string())?;
     }
     Ok(())
