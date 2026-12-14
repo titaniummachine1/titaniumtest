@@ -494,9 +494,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
         load_graph(&mut weights, w0);
     }
     let lr = if qat_mode { lr0 * 0.3 } else { lr0 };
+    let muon_lr0 = crate::flag_f64(args, "--muon-lr").unwrap_or(2e-3) as f32;
+    let muon_lr = if qat_mode { muon_lr0 * 0.3 } else { muon_lr0 };
+    // D5/D2378 routing: emb (8x49, the one true 2D matrix) -> SF-Muon; all 1-row vectors
+    // (wd/ws/winter/cheap/flip/dist/orient/biases) -> SF-AdamW (1D params per LAWS D5;
+    // Muon size-matching also cannot register three size-32 tensors). Fresh Optimiser per
+    // invocation = SF counter k=0 and zero momentum at the Stage B boundary (z=x=init).
     let reg = crate::gpusf::SfReg::<_>::default();
-    let params = crate::gpusf::SfParams { reg: reg.clone(), ..Default::default() };
-    let mut opt = Optimiser::<_, crate::gpusf::SfAdamW<_>>::new(defn, weights, device, params).map_err(|e| format!("{e:?}"))?;
+    let params = crate::gpumuon::MuonSfParams {
+        sf: crate::gpusf::SfParams { reg: reg.clone(), ..Default::default() },
+        shapes: vec![crate::gpumuon::MuonShape { name: "emb".into(), size: 8 * 49, rows: 8, cols: 49, buckets: 1 }],
+        muon_lr,
+        lr0: lr,
+        mom: 0.95,
+    };
+    let mut opt = Optimiser::<_, crate::gpumuon::MuonSfAdamW<_>>::new(defn, weights, device, params).map_err(|e| format!("{e:?}"))?;
     let reader = Pol3Reader { rows: Arc::new(train_rows), seed: if qat_mode { seed ^ 0x51ab } else { seed } };
     // NOTE: Pol3Reader defined below via PolReader alias pattern — see struct Pol3Reader impl above.
     let loader = ReadMapLoader::new(reader, mapper, 4);
