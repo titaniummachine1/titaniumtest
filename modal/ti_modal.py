@@ -14,6 +14,7 @@ The hub is built from a `git archive` snapshot of the committed HEAD (an edit du
 must map to a git ref); uncommitted changes are NOT shipped (a warning is printed).
 """
 import os
+import sys
 
 import modal
 
@@ -38,9 +39,10 @@ GIT_HEAD = (
 MODAL_BUILD_ENV = "CUDA_PATH=/usr/local/cuda TI_ALLOW_OPTIMIZED=1 TI_HUB_ALLOW_BUILD=1 TI_HUB_GIT_HEAD='%s' RUSTFLAGS='%s'" % (GIT_HEAD, RUSTFLAGS)
 BUILD = "cd /src/hub && %s $HOME/.cargo/bin/cargo build --release -p ti-worker --features cuda --bin ti-worker" % MODAL_BUILD_ENV
 # CPU-only build: the CUDA binary links libcuda.so.1 and cannot even start on a CPU
-# container, so game generation uses a second, CUDA-free binary. A separate target
-# dir keeps both builds cached in the image layer.
+# container, so game generation uses a second, CUDA-free binary. Skip BUILD_CPU on
+# pure GPU training launches so cached dep layers never recompile turso_sync_engine.
 BUILD_CPU = "cd /src/hub && CARGO_TARGET_DIR=/src/hub/target-cpu %s $HOME/.cargo/bin/cargo build --release -p ti-worker --bin ti-worker" % MODAL_BUILD_ENV
+WANT_CPU = any("gen_main" in a for a in sys.argv) or os.environ.get("TI_MODAL_WITH_CPU") == "1"
 
 
 def _snapshot():
@@ -98,7 +100,11 @@ image = (
     )
     .add_local_dir(HUB + r"\tools", "/src/hub/tools", copy=True)
     .add_local_dir(HUB + r"\crates", "/src/hub/crates", copy=True)
-    .run_commands(BUILD + " && cp target/release/ti-worker /usr/local/bin/ti-cuda" + " && " + BUILD_CPU + " && cp target-cpu/release/ti-worker /usr/local/bin/ti")
+    .run_commands(
+        (BUILD + " && cp target/release/ti-worker /usr/local/bin/ti-cuda" + " && " + BUILD_CPU + " && cp target-cpu/release/ti-worker /usr/local/bin/ti")
+        if WANT_CPU
+        else (BUILD + " && cp target/release/ti-worker /usr/local/bin/ti-cuda")
+    )
 )
 vol = modal.Volume.from_name("ti-data", create_if_missing=True)
 app = modal.App("ti-train", image=image)
