@@ -31,6 +31,8 @@ mod globals30;
 mod pol2_train;
 #[cfg(feature = "gpu")]
 mod pol3_train;
+#[cfg(feature = "gpu")]
+mod kata_build;
 mod rootq;
 #[cfg(feature = "gpu")]
 mod sn2_train;
@@ -824,6 +826,16 @@ fn run_train_subcmd(args: &[String]) -> ExitCode {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("policy2: {e}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+        #[cfg(feature = "gpu")]
+        Some("kata-build") => {
+            return match kata_build::run(&args[1..]) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("kata-build: {e}");
                     std::process::ExitCode::FAILURE
                 }
             };
