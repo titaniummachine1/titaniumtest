@@ -31,6 +31,7 @@ mod globals30;
 mod pol2_train;
 #[cfg(feature = "gpu")]
 mod pol3_train;
+mod rootq;
 #[cfg(feature = "gpu")]
 mod sn2_train;
 #[cfg(feature = "gpu")]
@@ -823,6 +824,15 @@ fn run_train_subcmd(args: &[String]) -> ExitCode {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("policy2: {e}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+        Some("root-q") => {
+            return match rootq::run(&args[1..]) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("root-q: {e}");
                     std::process::ExitCode::FAILURE
                 }
             };
