@@ -160,6 +160,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     eprintln!("[rootq] {total} rows, {} chains from {tdat_path}", chains.len());
     // build jobs: transitions within chains + fallback at chain starts (~1/len mix target 12% handled by caller choice of --fallback-every)
     let fallback_every: usize = crate::flag_u64(args, "--fallback-every").unwrap_or(8) as usize;
+    let shard_idx: usize = crate::flag_u64(args, "--shard-idx").unwrap_or(0) as usize;
+    let shard_count: usize = crate::flag_u64(args, "--shard-count").unwrap_or(1).max(1) as usize;
     let mut jobs: Vec<Job> = Vec::new();
     let mut buf = vec![0u8; 48 * 65536];
     let mut rows: Vec<(u64, u64, u8)> = Vec::with_capacity(total.min(4_000_000));
@@ -192,7 +194,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
             push_job(&mut jobs, i, i, true);
         }
     } else {
-        'outer: for ch in &chains {
+        'outer: for (ci, ch) in chains.iter().enumerate() {
+            if ci % shard_count != shard_idx {
+                continue;
+            }
             let start = ch.start as usize;
             let len = ch.len as usize;
             for k in 0..len {
