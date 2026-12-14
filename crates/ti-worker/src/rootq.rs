@@ -7,35 +7,42 @@
 //!        --out <rootq.bin> [--nodes 1200] [--threads 8] [--max-pos N] [--resume]
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write};
+use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::process::{Child, ChildStdin, ChildStdout, Command};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
 use titanium::Board;
 
+/// libataxx FEN matching `titanium::Board::to_ataxx_fen` (parsed by `serve`).
 fn board_str(b: &Board) -> String {
-    let mut s = String::with_capacity(64);
-    for y in 0..7 {
-        for x in 0..7 {
-            let bit = 1u64 << (y * 7 + x);
-            s.push(if b.occ[0] & bit != 0 {
+    let mut rows = Vec::with_capacity(7);
+    for r in 0..7 {
+        let mut row = String::with_capacity(7);
+        let mut gap = 0u32;
+        for f in 0..7 {
+            let bit = 1u64 << (r * 7 + f);
+            let c = if b.blockers & bit != 0 {
+                if gap > 0 { row.push_str(&gap.to_string()); gap = 0; }
+                '#'
+            } else if b.occ[0] & bit != 0 {
+                if gap > 0 { row.push_str(&gap.to_string()); gap = 0; }
                 'x'
             } else if b.occ[1] & bit != 0 {
+                if gap > 0 { row.push_str(&gap.to_string()); gap = 0; }
                 'o'
-            } else if b.blockers & bit != 0 {
-                '#'
             } else {
-                '.'
-            });
+                gap += 1;
+                continue;
+            };
+            row.push(c);
         }
-        if y > 0 {
-            s.push(' ');
+        if gap > 0 {
+            row.push_str(&gap.to_string());
         }
+        rows.push(row);
     }
-    s.push(' ');
-    s.push(if b.turn == 0 { 'b' } else { 'w' });
-    s
+    format!("{} {} 0 1", rows.join("/"), if b.turn == 0 { 'x' } else { 'o' })
 }
 
 struct Uai {
@@ -302,8 +309,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         continue;
                     }
                     let child = Board::from_occ(j.c0, j.c1, 0, j.ct);
-                    let want_fallback = j.fallback;
-                    let fb = if want_fallback { child } else { Board::from_occ(j.p0, j.p1, 0, j.pt) };
+                    // Always score legal moves of `child` so `(parent -> child)` dirty context matches Policy3 inference.
+                    let fb = child;
                     let mut seen: HashSet<(u64, u64)> = HashSet::new();
                     let mut moves: Vec<(u16, i16)> = Vec::new();
                     let ms = fb.legal_moves();
@@ -315,10 +322,6 @@ pub fn run(args: &[String]) -> Result<(), String> {
                         let nc = fb.make(m);
                         if !seen.insert((nc.occ[0], nc.occ[1])) {
                             continue;
-                        }
-                        if want_fallback {
-                            // fallback frames label the child position itself (parent := child)
-                            let _ = fb;
                         }
                         match uai.score(&nc, nodes) {
                             Ok(cp_child) => {

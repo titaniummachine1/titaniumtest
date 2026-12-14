@@ -419,7 +419,7 @@ pub fn load_rootq_items(path: &str, tau: f32, max_pos: usize) -> Result<Vec<PolI
         let (pt, ct) = (body[32], body[33]);
         let n = u16::from_le_bytes(body[34..36].try_into().unwrap()) as usize;
         let fallback = p0 == c0 && p1 == c1 && pt == ct;
-        let parent = Board::from_occ(p0, p1, 0, pt);
+        let _parent = Board::from_occ(p0, p1, 0, pt);
         let child = Board::from_occ(c0, c1, 0, ct);
         let changed = (c0 ^ p0) | (c1 ^ p1);
         let dirty = box1(changed);
@@ -444,8 +444,8 @@ pub fn load_rootq_items(path: &str, tau: f32, max_pos: usize) -> Result<Vec<PolI
         if !(z > 0.0) {
             continue;
         }
-        let empty = parent.empty();
-        let opp = parent.occ[(pt ^ 1) as usize];
+        let empty = child.empty();
+        let opp = child.occ[(ct ^ 1) as usize];
         for (i, &(mv, _q)) in qlist.iter().enumerate() {
             let (from, to, is_clone, _pass) = crate::data::unpack12(mv);
             if to >= 49 {
@@ -458,10 +458,10 @@ pub fn load_rootq_items(path: &str, tau: f32, max_pos: usize) -> Result<Vec<PolI
             let cheb = if from >= 0 { (fr - tr).abs().max(fc - tc).abs() as u8 } else { 1 };
             items.push(PolItem {
                 pos_id,
-                occ0: p0,
-                occ1: p1,
+                occ0: c0,
+                occ1: c1,
                 blk: 0,
-                turn: pt,
+                turn: ct,
                 from: if is_clone { -1 } else { from },
                 to,
                 is_jump: !is_clone,
@@ -477,7 +477,6 @@ pub fn load_rootq_items(path: &str, tau: f32, max_pos: usize) -> Result<Vec<PolI
                 wt: 1.0,
             });
         }
-        let _ = child;
         pos_id += 1;
         if pos_id as usize >= max_pos {
             break;
