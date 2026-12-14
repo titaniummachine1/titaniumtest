@@ -9,12 +9,14 @@ pub struct T5bFrontOp {
     pub batch: usize,
     pub width: usize,
     pub vocab: usize,
+    /// DW-pair (T5B4): pooled output also carries pool(clamp^2) as second half.
+    pub pair: bool,
 }
 
 impl T5bFrontOp {
     pub fn new(batch: usize, width: usize, vocab: usize) -> Self {
         assert!(width > 0 && vocab > 0);
-        Self { batch, width, vocab }
+        Self { batch, width, vocab, pair: false }
     }
 }
 
@@ -62,7 +64,8 @@ impl OpType for T5bFrontOp {
     }
 
     fn outputs(&self) -> Vec<TType> {
-        vec![TType::new(self.batch * D4DW5_POOL_REGIONS * self.width, DType::F32)]
+        let regions = if self.pair { 2 * D4DW5_POOL_REGIONS } else { D4DW5_POOL_REGIONS };
+        vec![TType::new(self.batch * regions * self.width, DType::F32)]
     }
 
     fn equals(&self, other: &TensorOp) -> bool {
@@ -95,7 +98,8 @@ impl OpType for T5bFrontOp {
                 }
             }
 
-            let out_b = &mut pooled[b * D4DW5_POOL_REGIONS * w..(b + 1) * D4DW5_POOL_REGIONS * w];
+            let regions = if self.pair { 2 * D4DW5_POOL_REGIONS } else { D4DW5_POOL_REGIONS };
+            let out_b = &mut pooled[b * regions * w..(b + 1) * regions * w];
             for sq in 0..D4DW5_SQUARES {
                 let (r0, c0) = ((sq / 7) as i32, (sq % 7) as i32);
                 let (reg, scale) = sq_region_and_scale(sq);
@@ -128,6 +132,11 @@ impl OpType for T5bFrontOp {
                     let y = pre.clamp(0.0, 1.0);
                     out_b[c] += 0.0625 * y;
                     out_b[reg * w + c] += scale * y;
+                    if self.pair {
+                        let y2 = y * y;
+                        out_b[D4DW5_POOL_REGIONS * w + c] += 0.0625 * y2;
+                        out_b[D4DW5_POOL_REGIONS * w + reg * w + c] += scale * y2;
+                    }
                 }
             }
         }
@@ -147,13 +156,14 @@ pub struct T5bFrontBwdOp(pub T5bFrontOp);
 
 impl OpType for T5bFrontBwdOp {
     fn opname(&self) -> String {
-        let T5bFrontOp { batch, width, vocab } = self.0;
-        format!("T5bFrontBwd<b={batch}, w={width}, v={vocab}>")
+        let T5bFrontOp { batch, width, vocab, pair } = self.0;
+        format!("T5bFrontBwd<b={batch}, w={width}, v={vocab}, pair={pair}>")
     }
 
     fn inputs(&self) -> Vec<TType> {
         let mut ins = self.0.inputs();
-        ins.push(TType::new(self.0.batch * D4DW5_POOL_REGIONS * self.0.width, DType::F32));
+        let regions = if self.0.pair { 2 * D4DW5_POOL_REGIONS } else { D4DW5_POOL_REGIONS };
+        ins.push(TType::new(self.0.batch * regions * self.0.width, DType::F32));
         ins
     }
 
@@ -202,7 +212,8 @@ impl OpType for T5bFrontBwdOp {
                     dst.fill(0.0);
                 }
             }
-            let dp = &d_pooled[b * D4DW5_POOL_REGIONS * w..(b + 1) * D4DW5_POOL_REGIONS * w];
+            let regions = if self.0.pair { 2 * D4DW5_POOL_REGIONS } else { D4DW5_POOL_REGIONS };
+            let dp = &d_pooled[b * regions * w..(b + 1) * regions * w];
 
             for sq in 0..D4DW5_SQUARES {
                 let (r0, c0) = ((sq / 7) as i32, (sq % 7) as i32);
@@ -232,7 +243,11 @@ impl OpType for T5bFrontBwdOp {
                     for r in 0..D4DW5_RADII {
                         pre += dw[r * w + c] * s[r];
                     }
-                    let dy = 0.0625 * dp[c] + scale * dp[reg * w + c];
+                    let mut dy = 0.0625 * dp[c] + scale * dp[reg * w + c];
+                    if self.0.pair {
+                        let y = pre.clamp(0.0, 1.0);
+                        dy += 2.0 * y * (0.0625 * dp[D4DW5_POOL_REGIONS * w + c] + scale * dp[D4DW5_POOL_REGIONS * w + reg * w + c]);
+                    }
                     let g = if pre > 0.0 && pre < 1.0 { dy } else { 0.0 };
                     dpre[sq * w + c] = g;
                     ddwb[c] += g;

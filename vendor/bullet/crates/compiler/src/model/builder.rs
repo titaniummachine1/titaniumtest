@@ -362,7 +362,29 @@ impl<'a> ModelNode<'a> {
         assert_eq!(spty.rows, luty.cols);
         assert_eq!(spty.cols, 1);
 
-        let op = T5bFront { batch: spty.batch, width: luty.rows, vocab: luty.cols };
+        let op = T5bFront { batch: spty.batch, width: luty.rows, vocab: luty.cols, pair: false };
+        Self { node: self.builder.add_op([self, dw, dwb, sparse], op), ..self }
+    }
+
+    pub fn t5b_front_pair(self, dw: Self, dwb: Self, sparse: Self) -> Self {
+        let luty = self.ty();
+        let dwy = dw.ty();
+        let dwby = dwb.ty();
+        let spty = sparse.ty();
+
+        assert_eq!(luty.layout, Layout::Dense(DType::F32));
+        assert_eq!(dwy.layout, Layout::Dense(DType::F32));
+        assert_eq!(dwby.layout, Layout::Dense(DType::F32));
+        let Layout::Sparse(49) = spty.layout else { panic!("Expected Sparse(49) for T5bFrontPair!") };
+        assert!(!luty.batch && !dwy.batch && !dwby.batch, "T5bFrontPair weights must be unbatched");
+        assert_eq!(dwy.rows, luty.rows);
+        assert_eq!(dwy.cols, 6);
+        assert_eq!(dwby.rows, luty.rows);
+        assert_eq!(dwby.cols, 1);
+        assert_eq!(spty.rows, luty.cols);
+        assert_eq!(spty.cols, 1);
+
+        let op = T5bFront { batch: spty.batch, width: luty.rows, vocab: luty.cols, pair: true };
         Self { node: self.builder.add_op([self, dw, dwb, sparse], op), ..self }
     }
 

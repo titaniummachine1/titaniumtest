@@ -808,6 +808,7 @@ fn run_train_subcmd(args: &[String]) -> ExitCode {
         Some("upscale") => return shrink::run_upscale(&args[1..]),
         Some("upscale-t5b") => return tnn5_train::run_upscale_t5b(&args[1..]),
         Some("convert5") => return tnn5_train::run_convert5(&args[1..]),
+        Some("convert6") => return tnn5_train::run_convert6(&args[1..]),
         Some("parity5dump") => return tnn5_train::run_parity5dump(&args[1..]),
         Some("split") => return shrink::run_split(&args[1..]),
         Some("remap") => return shrink::run_remap(&args[1..]),

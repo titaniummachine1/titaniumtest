@@ -246,16 +246,17 @@ pub struct T5bFront {
     pub(crate) batch: bool,
     pub(crate) width: usize,
     pub(crate) vocab: usize,
+    pub(crate) pair: bool,
 }
 
 impl ModelOperation for T5bFront {
     fn opname(&self) -> String {
-        let T5bFront { batch, width, vocab } = *self;
-        format!("T5bFront<{batch:?}, w={width}, v={vocab}>")
+        let T5bFront { batch, width, vocab, pair } = *self;
+        format!("T5bFront<{batch:?}, w={width}, v={vocab}, pair={pair}>")
     }
 
     fn inputs(&self) -> Vec<MType> {
-        let T5bFront { batch, width, vocab } = *self;
+        let T5bFront { batch, width, vocab, pair: _ } = *self;
         vec![
             MType { batch: false, rows: width, cols: vocab, layout: Layout::Dense(DType::F32) },
             MType { batch: false, rows: width, cols: operation::D4DW5_RADII, layout: Layout::Dense(DType::F32) },
@@ -265,14 +266,16 @@ impl ModelOperation for T5bFront {
     }
 
     fn output(&self) -> MType {
-        let T5bFront { batch, width, .. } = *self;
-        MType { batch, rows: operation::D4DW5_POOL_REGIONS * width, cols: 1, layout: Layout::Dense(DType::F32) }
+        let T5bFront { batch, width, pair, .. } = *self;
+        let regions = if pair { 2 * operation::D4DW5_POOL_REGIONS } else { operation::D4DW5_POOL_REGIONS };
+        MType { batch, rows: regions * width, cols: 1, layout: Layout::Dense(DType::F32) }
     }
 
     fn lower(&self, batch_size: usize, lower: &mut TensorIR, inputs: Vec<NodeId>) -> Result<NodeId, IRTrace> {
-        let T5bFront { batch, width, vocab } = *self;
+        let T5bFront { batch, width, vocab, pair } = *self;
         let eff_batch = if batch { batch_size } else { 1 };
-        let op = operation::T5bFrontOp::new(eff_batch, width, vocab);
+        let mut op = operation::T5bFrontOp::new(eff_batch, width, vocab);
+        op.pair = pair;
         lower.add_op(inputs, Ok::<_, IRTrace>(op)).map(|x| x[0])
     }
 }

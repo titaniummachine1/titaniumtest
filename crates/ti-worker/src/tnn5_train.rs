@@ -23,6 +23,7 @@ pub const T5B_L2: usize = 32;
 pub const T5B_POOL_DIM: usize = POOL_REGIONS * T5B_WIDTH; // 80
 /// Local (mainclean `titanium::tnn5` has no T5B3 magic yet — staged mirror).
 pub const T5B3_MAGIC: &[u8; 4] = b"T5B3";
+pub const T5B4_MAGIC: &[u8; 4] = b"T5B4";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tnn5Arch {
@@ -32,6 +33,8 @@ pub enum Tnn5Arch {
     T5B64,
     /// Route A only: T5B3 SCReLU-pair, w32, l1=64, l2=32, globals=30 (K3).
     T5B3P,
+    /// Route A + DW-pair: T5B4 pair64/32, globals=30, dw_pair (pdim x2).
+    T5B4P,
 }
 
 impl Tnn5Arch {
@@ -42,7 +45,8 @@ impl Tnn5Arch {
             "t5b32" | "b3-32" | "b3" => Ok(Self::T5B32),
             "t5b64" | "t5b-64" | "b3-64" | "64h" => Ok(Self::T5B64),
             "t5b3p" | "t5b3-pair" => Ok(Self::T5B3P),
-            _ => Err(format!("unknown TNN5 arch '{s}' (expected t5a, t5b, t5b32, t5b64, or t5b3p)")),
+            "t5b4p" | "t5b4-pair" => Ok(Self::T5B4P),
+            _ => Err(format!("unknown TNN5 arch '{s}' (expected t5a, t5b, t5b32, t5b64, t5b3p, or t5b4p)")),
         }
     }
 
@@ -53,11 +57,12 @@ impl Tnn5Arch {
             Self::T5B32 => "t5b32",
             Self::T5B64 => "t5b64",
             Self::T5B3P => "t5b3p",
+            Self::T5B4P => "t5b4p",
         }
     }
 
     pub fn is_b(self) -> bool {
-        matches!(self, Self::T5B | Self::T5B32 | Self::T5B64 | Self::T5B3P)
+        matches!(self, Self::T5B | Self::T5B32 | Self::T5B64 | Self::T5B3P | Self::T5B4P)
     }
 
     pub fn t5b_width(self) -> usize {
@@ -66,6 +71,7 @@ impl Tnn5Arch {
             Self::T5B32 => T5B32_WIDTH,
             Self::T5B64 => T5B64_WIDTH,
             Self::T5B3P => T5B32_WIDTH,
+            Self::T5B4P => T5B32_WIDTH,
             Self::T5A => T5A_WIDTH,
         }
     }
@@ -81,6 +87,7 @@ pub struct Tnn5Net {
     pub buckets: usize,
     pub has_dis: bool,
     pub pair: bool,
+    pub dw_pair: bool,
     pub globals: usize,
     pub lut: Vec<f32>,
     pub lut_b: Vec<f32>,
@@ -143,6 +150,7 @@ impl Tnn5Net {
     pub fn l1_in(&self) -> usize {
         match self.arch {
             Tnn5Arch::T5A => self.width,
+            Tnn5Arch::T5B4P => 2 * POOL_REGIONS * self.width,
             Tnn5Arch::T5B | Tnn5Arch::T5B32 | Tnn5Arch::T5B64 | Tnn5Arch::T5B3P => {
                 POOL_REGIONS * self.width
             }
@@ -152,7 +160,7 @@ impl Tnn5Net {
     pub fn out_in(&self) -> usize {
         match self.arch {
             Tnn5Arch::T5A => self.l1,
-            Tnn5Arch::T5B3P => 2 * (self.l1 + self.l2),
+            Tnn5Arch::T5B3P | Tnn5Arch::T5B4P => 2 * (self.l1 + self.l2),
             Tnn5Arch::T5B | Tnn5Arch::T5B32 | Tnn5Arch::T5B64 => self.l1 + self.l2,
         }
     }
@@ -160,7 +168,7 @@ impl Tnn5Net {
     pub fn new(arch: Tnn5Arch, seed: u64) -> Self {
         match arch {
             Tnn5Arch::T5A => Self::new_t5a(seed),
-            Tnn5Arch::T5B | Tnn5Arch::T5B32 | Tnn5Arch::T5B64 | Tnn5Arch::T5B3P => {
+            Tnn5Arch::T5B | Tnn5Arch::T5B32 | Tnn5Arch::T5B64 | Tnn5Arch::T5B3P | Tnn5Arch::T5B4P => {
                 Self::new_t5b_width(arch.t5b_width(), arch, seed)
             }
         }
@@ -179,6 +187,7 @@ impl Tnn5Net {
             buckets: nb,
             has_dis: false,
             pair: false,
+            dw_pair: false,
             globals: GLOBAL_K,
             lut: fill_uniform(e * w, 0.02, &mut s),
             lut_b: vec![0.25; w],
@@ -208,11 +217,12 @@ impl Tnn5Net {
         let (e, l1, l2, nb) = (BORDER_D4_TOTAL, T5B_L1, T5B_L2, T5_BUCKETS);
         let pdim = POOL_REGIONS * w;
         let l1_scale = 0.5 / (pdim as f32).sqrt();
-        let (pair, gk) = if arch == Tnn5Arch::T5B3P {
-            (true, crate::globals30::GLOBAL_K3)
-        } else {
-            (false, GLOBAL_K)
+        let (pair, gk, dwp) = match arch {
+            Tnn5Arch::T5B3P => (true, crate::globals30::GLOBAL_K3, false),
+            Tnn5Arch::T5B4P => (true, crate::globals30::GLOBAL_K3, true),
+            _ => (false, GLOBAL_K, false),
         };
+        let pdim_eff = if dwp { 2 * pdim } else { pdim };
         let l2_in = if pair { 2 * l1 } else { l1 };
         let l2_scale = 0.5 / (l2_in as f32).sqrt();
         let oi = if pair { 2 * (l1 + l2) } else { l1 + l2 };
@@ -225,13 +235,14 @@ impl Tnn5Net {
             buckets: nb,
             has_dis: false,
             pair,
+            dw_pair: dwp,
             globals: gk,
             lut: fill_uniform(e * w, 0.02, &mut s),
             lut_b: Vec::new(),
             dw: vec![0.0; D4_RADII * w],
             dw_b: vec![0.25; w],
-            dtab: vec![0.0; DELTA_BINS * pdim],
-            l1_w: fill_uniform(nb * l1 * pdim, l1_scale, &mut s),
+            dtab: vec![0.0; DELTA_BINS * pdim_eff],
+            l1_w: fill_uniform(nb * l1 * pdim_eff, l1_scale, &mut s),
             l1_b: vec![0.1; nb * l1],
             l1_gw: vec![0.0; nb * l1 * gk],
             film_g: vec![0.0; nb * DELTA_BINS * l1],
@@ -263,6 +274,31 @@ impl Tnn5Net {
                 push_f32s(&mut out, &self.l1_gw);
                 push_f32s(&mut out, &self.film_g);
                 push_f32s(&mut out, &self.film_b);
+                push_f32s(&mut out, &self.out_w);
+                push_f32s(&mut out, &self.out_b);
+                if self.has_dis {
+                    push_f32s(&mut out, &self.dis_w);
+                    push_f32s(&mut out, &self.dis_b);
+                }
+            }
+            Tnn5Arch::T5B4P => {
+                out.extend_from_slice(T5B4_MAGIC);
+                for x in [self.entries, self.width, self.l1, self.l2, self.buckets] {
+                    out.extend_from_slice(&(x as u32).to_le_bytes());
+                }
+                out.extend_from_slice(&flags.to_le_bytes());
+                out.extend_from_slice(&(self.globals as u32).to_le_bytes());
+                push_f32s(&mut out, &self.lut);
+                push_f32s(&mut out, &self.dw);
+                push_f32s(&mut out, &self.dw_b);
+                push_f32s(&mut out, &self.dtab);
+                push_f32s(&mut out, &self.l1_w);
+                push_f32s(&mut out, &self.l1_b);
+                push_f32s(&mut out, &self.l1_gw);
+                push_f32s(&mut out, &self.film_g);
+                push_f32s(&mut out, &self.film_b);
+                push_f32s(&mut out, &self.l2_w);
+                push_f32s(&mut out, &self.l2_b);
                 push_f32s(&mut out, &self.out_w);
                 push_f32s(&mut out, &self.out_b);
                 if self.has_dis {
@@ -360,6 +396,7 @@ impl Tnn5Net {
                 buckets,
                 has_dis,
                 pair: false,
+                dw_pair: false,
                 globals: GLOBAL_K,
                 lut,
                 lut_b,
@@ -424,6 +461,7 @@ impl Tnn5Net {
                 buckets,
                 has_dis,
                 pair: false,
+                dw_pair: false,
                 globals: GLOBAL_K,
                 lut,
                 lut_b: Vec::new(),
@@ -442,7 +480,7 @@ impl Tnn5Net {
                 dis_w,
                 dis_b,
             })
-        } else if &d[0..4] == T5B3_MAGIC {
+        } else if &d[0..4] == T5B3_MAGIC || &d[0..4] == T5B4_MAGIC {
             if d.len() < 32 {
                 return Err("T5B3 header too short".into());
             }
@@ -462,14 +500,16 @@ impl Tnn5Net {
                 ));
             }
             let has_dis = (flags & 1) != 0;
+            let dw_pair = &d[0..4] == T5B4_MAGIC;
             let pdim = POOL_REGIONS * width;
+            let pdim_file = if dw_pair { 2 * pdim } else { pdim };
             let oi = 2 * (l1 + l2);
             let mut p = 32usize;
             let lut = take_f32s(d, &mut p, entries * width)?;
             let dw = take_f32s(d, &mut p, D4_RADII * width)?;
             let dw_b = take_f32s(d, &mut p, width)?;
-            let dtab = take_f32s(d, &mut p, DELTA_BINS * pdim)?;
-            let l1_w = take_f32s(d, &mut p, buckets * l1 * pdim)?;
+            let dtab = take_f32s(d, &mut p, DELTA_BINS * pdim_file)?;
+            let l1_w = take_f32s(d, &mut p, buckets * l1 * pdim_file)?;
             let l1_b = take_f32s(d, &mut p, buckets * l1)?;
             let l1_gw = take_f32s(d, &mut p, buckets * l1 * globals)?;
             let film_g = take_f32s(d, &mut p, buckets * DELTA_BINS * l1)?;
@@ -484,7 +524,7 @@ impl Tnn5Net {
                 return Err("T5B3 trailing bytes".into());
             }
             Ok(Self {
-                arch: Tnn5Arch::T5B3P,
+                arch: if dw_pair { Tnn5Arch::T5B4P } else { Tnn5Arch::T5B3P },
                 entries,
                 width,
                 l1,
@@ -492,6 +532,7 @@ impl Tnn5Net {
                 buckets,
                 has_dis,
                 pair: true,
+                dw_pair,
                 globals,
                 lut,
                 lut_b: Vec::new(),
@@ -560,8 +601,9 @@ impl Tnn5Net {
                 }
                 Tnn5Fwd { y: o, bucket, h1, h2: Vec::new() }
             }
-            Tnn5Arch::T5B | Tnn5Arch::T5B32 | Tnn5Arch::T5B64 | Tnn5Arch::T5B3P => {
+            Tnn5Arch::T5B | Tnn5Arch::T5B32 | Tnn5Arch::T5B64 | Tnn5Arch::T5B3P | Tnn5Arch::T5B4P => {
                 let w = self.width;
+                let pdim_eff0 = if self.dw_pair { 2 * POOL_REGIONS * w } else { POOL_REGIONS * w };
                 let (globv, gk): (Vec<f32>, usize) = if self.pair {
                     let (_, _, g30) = crate::globals30::global_features30(b);
                     (g30.to_vec(), crate::globals30::GLOBAL_K3)
@@ -575,6 +617,7 @@ impl Tnn5Net {
                     x[sq * w..(sq + 1) * w].copy_from_slice(&self.lut[id * w..(id + 1) * w]);
                 }
                 let mut pools = vec![0.0f32; pdim];
+                let mut pools2 = vec![0.0f32; pdim];
                 let tab = pat3::tables();
                 for sq in 0..SQUARES {
                     let r0 = (sq / 7) as i32;
@@ -612,20 +655,30 @@ impl Tnn5Net {
                         let y = m.clamp(0.0, 1.0);
                         pools[c] += y * (1.0 / 16.0);
                         pools[(1 + g) * w + c] += y * gs;
+                        if self.dw_pair {
+                            let y2 = y * y;
+                            pools2[c] += y2 * (1.0 / 16.0);
+                            pools2[(1 + g) * w + c] += y2 * gs;
+                        }
                     }
                 }
-                let mut p_in = vec![0.0f32; pdim];
-                let drow = &self.dtab[db_us * pdim..(db_us + 1) * pdim];
+                let mut p_in = vec![0.0f32; pdim_eff0];
+                let drow = &self.dtab[db_us * pdim_eff0..(db_us + 1) * pdim_eff0];
                 for k in 0..pdim {
                     p_in[k] = (pools[k] + drow[k]).clamp(0.0, 1.0);
+                }
+                if self.dw_pair {
+                    for k in 0..pdim {
+                        p_in[pdim + k] = (pools2[k] + drow[pdim + k]).clamp(0.0, 1.0);
+                    }
                 }
                 let mut h1 = vec![0.0f32; T5B_L1];
                 let fg_off = (bucket * DELTA_BINS + db_us) * T5B_L1;
                 for j in 0..T5B_L1 {
                     let r = bucket * T5B_L1 + j;
-                    let row = &self.l1_w[r * pdim..(r + 1) * pdim];
+                    let row = &self.l1_w[r * pdim_eff0..(r + 1) * pdim_eff0];
                     let mut s = self.l1_b[r];
-                    for k in 0..pdim {
+                    for k in 0..pdim_eff0 {
                         s += row[k] * p_in[k];
                     }
                     let grow = &self.l1_gw[r * gk..(r + 1) * gk];
@@ -902,6 +955,66 @@ pub fn run_parity5dump(args: &[String]) -> std::process::ExitCode {
     }
     print!("{out}");
     std::process::ExitCode::SUCCESS
+}
+
+/// DW-pair graft converter: T5B3P (pair, K3=30) -> T5B4P (pair + DW-pair).
+/// dtab rows widen pdim -> 2*pdim ([old | 0]); l1_w fan-in widens likewise.
+/// Step-0 identical outputs by construction (zero second-half fan-in).
+/// Usage: `ti train convert6 --in <t5b3p.tnn> --out <t5b4p.tnn>`
+pub fn run_convert6(args: &[String]) -> std::process::ExitCode {
+    let f = |n: &str| crate::flag_str(args, n);
+    let (Some(inp), Some(out)) = (f("--in"), f("--out")) else {
+        eprintln!("usage: ti train convert6 --in <t5b3p.tnn> --out <t5b4p.tnn>");
+        return std::process::ExitCode::FAILURE;
+    };
+    let r: Result<(), String> = (|| {
+        let bytes = std::fs::read(&inp).map_err(|e| format!("{inp}: {e}"))?;
+        let src = Tnn5Net::from_bytes(&bytes)?;
+        if src.arch != Tnn5Arch::T5B3P || !src.pair || src.dw_pair || src.width != T5B32_WIDTH || src.l1 != T5B_L1 || src.l2 != T5B_L2 {
+            return Err(format!(
+                "convert6 requires T5B3P w32 l1={} l2={} (got arch {} w{} l1={} l2={} pair={} dw_pair={})",
+                T5B_L1, T5B_L2, src.arch.name(), src.width, src.l1, src.l2, src.pair, src.dw_pair
+            ));
+        }
+        let (nb, l1) = (src.buckets, src.l1);
+        let pdim = POOL_REGIONS * src.width;
+        let mut dst = src.clone();
+        dst.arch = Tnn5Arch::T5B4P;
+        dst.dw_pair = true;
+        // dtab: [DELTA_BINS][pdim] -> [DELTA_BINS][2*pdim] ([old | 0] per row)
+        let mut dtab = vec![0.0f32; DELTA_BINS * 2 * pdim];
+        for db in 0..DELTA_BINS {
+            dtab[db * 2 * pdim..db * 2 * pdim + pdim].copy_from_slice(&src.dtab[db * pdim..(db + 1) * pdim]);
+        }
+        dst.dtab = dtab;
+        // l1_w: fan-in pdim -> 2*pdim ([old | 0] per row)
+        let mut l1w = vec![0.0f32; nb * l1 * 2 * pdim];
+        for rr in 0..nb * l1 {
+            l1w[rr * 2 * pdim..rr * 2 * pdim + pdim].copy_from_slice(&src.l1_w[rr * pdim..(rr + 1) * pdim]);
+        }
+        dst.l1_w = l1w;
+        let buf = dst.to_bytes();
+        let back = Tnn5Net::from_bytes(&buf)?;
+        assert!(back.dw_pair && back.arch == Tnn5Arch::T5B4P && back.l1_w.len() == dst.l1_w.len());
+        std::fs::write(&out, &buf).map_err(|e| format!("{out}: {e}"))?;
+        println!(
+            "[convert6] {} ({} B, sha256 {}) -> {} ({} B, sha256 {})",
+            inp,
+            bytes.len(),
+            crate::hash::file_label(&inp),
+            out,
+            buf.len(),
+            crate::hash::file_label(&out)
+        );
+        Ok(())
+    })();
+    match r {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("convert6: {e}");
+            std::process::ExitCode::FAILURE
+        }
+    }
 }
 
 pub fn run_convert5(args: &[String]) -> std::process::ExitCode {

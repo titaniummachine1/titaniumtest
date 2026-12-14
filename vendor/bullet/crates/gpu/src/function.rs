@@ -609,6 +609,103 @@ extern "C" __global__ void t5b_front_fwd(
 }
 "#;
 
+static T5B_FRONT_PAIR_FWD_CUDA: &str = r#"
+extern "C" __global__ void t5b_front_pair_fwd(
+    const float* __restrict__ lutw,
+    const float* __restrict__ dw,
+    const float* __restrict__ dwb,
+    const int* __restrict__ pats,
+    float* __restrict__ pooled
+) {
+    __shared__ int s_pat[49];
+    __shared__ float s_x[121][TW];
+    __shared__ float s_red[10][ST][TW];
+    const int tid = threadIdx.x;
+    const int st = tid / TW;
+    const int lc = tid % TW;
+    const int c = blockIdx.y * TW + lc;
+
+    float* x_flat = &s_x[0][0];
+    for (int i = tid; i < 121 * TW; i += BDIM) {
+        x_flat[i] = 0.0f;
+    }
+
+    const float r_dwb = dwb[c];
+    const float r_dw0 = dw[0 * W + c];
+    const float r_dw1 = dw[1 * W + c];
+    const float r_dw2 = dw[2 * W + c];
+    const float r_dw3 = dw[3 * W + c];
+    const float r_dw4 = dw[4 * W + c];
+    const float r_dw5 = dw[5 * W + c];
+    __syncthreads();
+
+    for (int b = blockIdx.x; b < BATCH; b += gridDim.x) {
+        if (tid < 49) {
+            s_pat[tid] = pats[b * 49 + tid];
+        }
+        __syncthreads();
+
+        for (int sq = st; sq < 49; sq += ST) {
+            int pat = s_pat[sq];
+            int r0 = sq / 7;
+            int c0 = sq % 7;
+            s_x[(r0 + 2) * 11 + (c0 + 2)][lc] = (pat >= 0) ? lutw[pat * W + c] : 0.0f;
+        }
+        __syncthreads();
+
+        float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f, p3 = 0.0f, p4 = 0.0f;
+        float q0 = 0.0f, q1 = 0.0f, q2 = 0.0f, q3 = 0.0f, q4 = 0.0f;
+
+        for (int sq = st; sq < 49; sq += ST) {
+            const int r0 = sq / 7;
+            const int c0 = sq % 7;
+            const float* px = &s_x[(r0 + 2) * 11 + (c0 + 2)][lc];
+
+            const float s0 = px[0];
+            const float s1 = px[-11 * TW] + px[11 * TW] + px[-1 * TW] + px[1 * TW];
+            const float s2 = px[-12 * TW] + px[-10 * TW] + px[10 * TW] + px[12 * TW];
+            const float s3 = px[-22 * TW] + px[22 * TW] + px[-2 * TW] + px[2 * TW];
+            const float s4 = px[-23 * TW] + px[-21 * TW] + px[-13 * TW] + px[-9 * TW]
+                + px[9 * TW] + px[13 * TW] + px[21 * TW] + px[23 * TW];
+            const float s5 = px[-24 * TW] + px[-20 * TW] + px[20 * TW] + px[24 * TW];
+
+            const float pre = r_dwb + (1.0f + r_dw0) * s0
+                + r_dw1 * s1 + r_dw2 * s2 + r_dw3 * s3 + r_dw4 * s4 + r_dw5 * s5;
+            const float y = fminf(fmaxf(pre, 0.0f), 1.0f);
+            const float y2 = y * y;
+
+            p0 += 0.0625f * y;
+            q0 += 0.0625f * y2;
+            if (r0 >= 2 && r0 <= 4 && c0 >= 2 && c0 <= 4) { p1 += 0.125f * y; q1 += 0.125f * y2; }
+            else if (r0 >= 1 && r0 <= 5 && c0 >= 1 && c0 <= 5) { p2 += 0.125f * y; q2 += 0.125f * y2; }
+            else if ((r0 == 0 || r0 == 6) && (c0 == 0 || c0 == 6)) { p4 += 0.25f * y; q4 += 0.25f * y2; }
+            else { p3 += 0.125f * y; q3 += 0.125f * y2; }
+        }
+
+        s_red[0][st][lc] = p0;
+        s_red[1][st][lc] = p1;
+        s_red[2][st][lc] = p2;
+        s_red[3][st][lc] = p3;
+        s_red[4][st][lc] = p4;
+        s_red[5][st][lc] = q0;
+        s_red[6][st][lc] = q1;
+        s_red[7][st][lc] = q2;
+        s_red[8][st][lc] = q3;
+        s_red[9][st][lc] = q4;
+        __syncthreads();
+
+        if (st < 10) {
+            float sum = 0.0f;
+            for (int j = 0; j < ST; ++j) {
+                sum += s_red[st][j][lc];
+            }
+            pooled[b * (10 * W) + st * W + c] = sum;
+        }
+        __syncthreads();
+    }
+}
+"#;
+
 static T5B_FRONT_BWD_CUDA: &str = r#"
 extern "C" __global__ void t5b_front_bwd(
     const float* __restrict__ lutw,
@@ -753,6 +850,157 @@ extern "C" __global__ void t5b_front_bwd(
 }
 "#;
 
+static T5B_FRONT_PAIR_BWD_CUDA: &str = r#"
+extern "C" __global__ void t5b_front_pair_bwd(
+    const float* __restrict__ lutw,
+    const float* __restrict__ dw,
+    const float* __restrict__ dwb,
+    const int* __restrict__ pats,
+    const float* __restrict__ d_pooled,
+    float* __restrict__ dlutw,
+    float* __restrict__ ddw,
+    float* __restrict__ ddwb
+) {
+    __shared__ int s_pat[49];
+    __shared__ float s_x[121][TW];
+    __shared__ float s_d[121][TW];
+
+    const int tid = threadIdx.x;
+    const int st = tid / TW;
+    const int lc = tid % TW;
+    const int c = blockIdx.y * TW + lc;
+
+    float* x_flat = &s_x[0][0];
+    float* d_flat = &s_d[0][0];
+    for (int i = tid; i < 121 * TW; i += BDIM) {
+        x_flat[i] = 0.0f;
+        d_flat[i] = 0.0f;
+    }
+
+    const float r_dwb = dwb[c];
+    const float r_dw0 = dw[0 * W + c];
+    const float r_dw1 = dw[1 * W + c];
+    const float r_dw2 = dw[2 * W + c];
+    const float r_dw3 = dw[3 * W + c];
+    const float r_dw4 = dw[4 * W + c];
+    const float r_dw5 = dw[5 * W + c];
+    __syncthreads();
+
+    float adw0 = 0.0f, adw1 = 0.0f, adw2 = 0.0f, adw3 = 0.0f, adw4 = 0.0f, adw5 = 0.0f, adwb = 0.0f;
+
+    for (int b = blockIdx.x; b < BATCH; b += gridDim.x) {
+        if (tid < 49) {
+            s_pat[tid] = pats[b * 49 + tid];
+        }
+        __syncthreads();
+
+        for (int sq = st; sq < 49; sq += ST) {
+            int pat = s_pat[sq];
+            int r0 = sq / 7;
+            int c0 = sq % 7;
+            s_x[(r0 + 2) * 11 + (c0 + 2)][lc] = (pat >= 0) ? lutw[pat * W + c] : 0.0f;
+        }
+        __syncthreads();
+
+        const int dp_base = b * (10 * W);
+        const float dp0 = d_pooled[dp_base + 0 * W + c];
+        const float dp1 = d_pooled[dp_base + 1 * W + c];
+        const float dp2 = d_pooled[dp_base + 2 * W + c];
+        const float dp3 = d_pooled[dp_base + 3 * W + c];
+        const float dp4 = d_pooled[dp_base + 4 * W + c];
+        const float dq0 = d_pooled[dp_base + 5 * W + c];
+        const float dq1 = d_pooled[dp_base + 6 * W + c];
+        const float dq2 = d_pooled[dp_base + 7 * W + c];
+        const float dq3 = d_pooled[dp_base + 8 * W + c];
+        const float dq4 = d_pooled[dp_base + 9 * W + c];
+
+        for (int sq = st; sq < 49; sq += ST) {
+            const int r0 = sq / 7;
+            const int c0 = sq % 7;
+            const int cell = (r0 + 2) * 11 + (c0 + 2);
+            const float* px = &s_x[cell][lc];
+
+            const float s0 = px[0];
+            const float s1 = px[-11 * TW] + px[11 * TW] + px[-1 * TW] + px[1 * TW];
+            const float s2 = px[-12 * TW] + px[-10 * TW] + px[10 * TW] + px[12 * TW];
+            const float s3 = px[-22 * TW] + px[22 * TW] + px[-2 * TW] + px[2 * TW];
+            const float s4 = px[-23 * TW] + px[-21 * TW] + px[-13 * TW] + px[-9 * TW]
+                + px[9 * TW] + px[13 * TW] + px[21 * TW] + px[23 * TW];
+            const float s5 = px[-24 * TW] + px[-20 * TW] + px[20 * TW] + px[24 * TW];
+
+            const float pre = r_dwb + (1.0f + r_dw0) * s0
+                + r_dw1 * s1 + r_dw2 * s2 + r_dw3 * s3 + r_dw4 * s4 + r_dw5 * s5;
+
+            float dy = 0.0625f * dp0;
+            float dy2 = 0.0625f * dq0;
+            if (r0 >= 2 && r0 <= 4 && c0 >= 2 && c0 <= 4) { dy += 0.125f * dp1; dy2 += 0.125f * dq1; }
+            else if (r0 >= 1 && r0 <= 5 && c0 >= 1 && c0 <= 5) { dy += 0.125f * dp2; dy2 += 0.125f * dq2; }
+            else if ((r0 == 0 || r0 == 6) && (c0 == 0 || c0 == 6)) { dy += 0.25f * dp4; dy2 += 0.25f * dq4; }
+            else { dy += 0.125f * dp3; dy2 += 0.125f * dq3; }
+
+            const float yv = fminf(fmaxf(pre, 0.0f), 1.0f);
+            dy += 2.0f * yv * dy2;
+            const float g = (pre > 0.0f && pre < 1.0f) ? dy : 0.0f;
+            s_d[cell][lc] = g;
+            adw0 += g * s0;
+            adw1 += g * s1;
+            adw2 += g * s2;
+            adw3 += g * s3;
+            adw4 += g * s4;
+            adw5 += g * s5;
+            adwb += g;
+        }
+        __syncthreads();
+
+        for (int sq = st; sq < 49; sq += ST) {
+            const int pat = s_pat[sq];
+            if (pat < 0) continue;
+            const int r0 = sq / 7;
+            const int c0 = sq % 7;
+            const float* pd = &s_d[(r0 + 2) * 11 + (c0 + 2)][lc];
+
+            const float g0 = pd[0];
+            const float g1 = pd[-11 * TW] + pd[11 * TW] + pd[-1 * TW] + pd[1 * TW];
+            const float g2 = pd[-12 * TW] + pd[-10 * TW] + pd[10 * TW] + pd[12 * TW];
+            const float g3 = pd[-22 * TW] + pd[22 * TW] + pd[-2 * TW] + pd[2 * TW];
+            const float g4 = pd[-23 * TW] + pd[-21 * TW] + pd[-13 * TW] + pd[-9 * TW]
+                + pd[9 * TW] + pd[13 * TW] + pd[21 * TW] + pd[23 * TW];
+            const float g5 = pd[-24 * TW] + pd[-20 * TW] + pd[20 * TW] + pd[24 * TW];
+
+            const float dx = g0 + r_dw0 * g0 + r_dw1 * g1 + r_dw2 * g2
+                + r_dw3 * g3 + r_dw4 * g4 + r_dw5 * g5;
+            if (dx != 0.0f) {
+                atomicAdd(&dlutw[pat * W + c], dx);
+            }
+        }
+        __syncthreads();
+    }
+
+    x_flat[(0 * ST + st) * TW + lc] = adw0;
+    x_flat[(1 * ST + st) * TW + lc] = adw1;
+    x_flat[(2 * ST + st) * TW + lc] = adw2;
+    x_flat[(3 * ST + st) * TW + lc] = adw3;
+    x_flat[(4 * ST + st) * TW + lc] = adw4;
+    x_flat[(5 * ST + st) * TW + lc] = adw5;
+    x_flat[(6 * ST + st) * TW + lc] = adwb;
+    __syncthreads();
+
+    if (st < 7) {
+        float sum = 0.0f;
+        for (int j = 0; j < ST; ++j) {
+            sum += x_flat[(st * ST + j) * TW + lc];
+        }
+        if (sum != 0.0f) {
+            if (st < 6) {
+                atomicAdd(&ddw[st * W + c], sum);
+            } else {
+                atomicAdd(&ddwb[c], sum);
+            }
+        }
+    }
+}
+"#;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodegenT5bFront(pub DeviceProps);
 
@@ -769,7 +1017,8 @@ impl IRTransform for CodegenT5bFront {
                 let st = (256 / tw).clamp(7, 49);
                 let bdim = st * tw;
                 let gdim_x = fwd.batch.min(512);
-                let src = T5B_FRONT_FWD_CUDA
+                let src0 = if fwd.pair { T5B_FRONT_PAIR_FWD_CUDA } else { T5B_FRONT_FWD_CUDA };
+                let src = src0
                     .replace("BDIM", &bdim.to_string())
                     .replace("BATCH", &fwd.batch.to_string())
                     .replace("ST", &st.to_string())
@@ -779,7 +1028,7 @@ impl IRTransform for CodegenT5bFront {
                     KernelSrc::new(
                         fwd.inputs(),
                         fwd.outputs(),
-                        "t5b_front_fwd".to_string(),
+                        if fwd.pair { "t5b_front_pair_fwd".to_string() } else { "t5b_front_fwd".to_string() },
                         src,
                         vec![(0, true), (1, true), (2, true), (3, true), (0, false)],
                         Default::default(),
@@ -800,7 +1049,8 @@ impl IRTransform for CodegenT5bFront {
                 let st = (256 / tw).clamp(7, 49);
                 let bdim = st * tw;
                 let gdim_x = f.batch.min(512);
-                let src = T5B_FRONT_BWD_CUDA
+                let src0 = if f.pair { T5B_FRONT_PAIR_BWD_CUDA } else { T5B_FRONT_BWD_CUDA };
+                let src = src0
                     .replace("BDIM", &bdim.to_string())
                     .replace("BATCH", &f.batch.to_string())
                     .replace("ST", &st.to_string())
@@ -810,7 +1060,7 @@ impl IRTransform for CodegenT5bFront {
                     KernelSrc::new(
                         bwd.inputs(),
                         bwd.outputs(),
-                        "t5b_front_bwd".to_string(),
+                        if f.pair { "t5b_front_pair_bwd".to_string() } else { "t5b_front_bwd".to_string() },
                         src,
                         vec![
                             (0, true),
