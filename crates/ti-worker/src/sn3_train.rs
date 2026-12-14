@@ -8,6 +8,7 @@
 //!   ti train sn3 --pairs <frontier.bin> --trunk <t5b4p_routea.tnn> --out <dir> [...]
 //!   ti train sn3 ... --qat --init-weights <phase1.bin>
 
+use std::io::{BufReader, Read};
 use std::sync::Arc;
 
 use bullet_compiler::tensor::TValue;
@@ -38,32 +39,73 @@ pub struct Sn3Item {
     pub fallback: bool,
 }
 
+fn max_abs(v: &[f32]) -> f32 {
+    v.iter().fold(0f32, |a, &x| a.max(x.abs()))
+}
+
+fn write_atomic(path: &str, bytes: &[u8]) -> Result<(), String> {
+    let tmp = format!("{path}.tmp");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("{tmp}: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("{path}: {e}"))
+}
+
+/// Stream one or comma-separated frontier part files (`REC = 72` B aligned) with global stride.
 pub fn load_items(path: &str, max_n: usize, fallback_every: usize) -> Result<Vec<Sn3Item>, String> {
-    let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
-    let total = bytes.len() / REC;
-    let stride = (total / max_n.max(1)).max(1);
-    let mut out = Vec::new();
-    let u = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
-    let mut i = 0usize;
-    while i < total {
-        let r = &bytes[i * REC..(i + 1) * REC];
-        let it = Sn3Item {
-            p0: u(r, 0),
-            p1: u(r, 8),
-            pblk: u(r, 16),
-            pturn: r[24],
-            c0: u(r, 32),
-            c1: u(r, 40),
-            cblk: u(r, 48),
-            cturn: r[56],
-            cp: i32::from_le_bytes(r[60..64].try_into().unwrap()) as f32,
-            fallback: false,
-        };
-        out.push(it);
-        if fallback_every > 0 && (out.len() % fallback_every) == 0 {
-            out.push(Sn3Item { fallback: true, ..it });
+    let paths: Vec<&str> = path.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    if paths.is_empty() {
+        return Err("--pairs path empty".into());
+    }
+    let mut part_recs: Vec<(&str, usize)> = Vec::with_capacity(paths.len());
+    let mut total = 0usize;
+    for p in paths {
+        let len = std::fs::metadata(p).map_err(|e| format!("{p}: {e}"))?.len() as usize;
+        if len % REC != 0 {
+            return Err(format!("{p}: length {len} not a multiple of {REC}"));
         }
-        i += stride;
+        let n = len / REC;
+        total += n;
+        part_recs.push((p, n));
+    }
+    let stride = (total / max_n.max(1)).max(1);
+    let base_n = if total == 0 { 0 } else { (total - 1) / stride + 1 };
+    let cap = if fallback_every > 1 {
+        base_n + base_n / (fallback_every - 1) + 2
+    } else if fallback_every == 1 {
+        base_n * 2
+    } else {
+        base_n
+    };
+    let mut out = Vec::with_capacity(cap);
+    let u = |b: &[u8], o: usize| u64::from_le_bytes(b[o..o + 8].try_into().unwrap());
+    let mut global_idx = 0usize;
+    let mut next_pick = 0usize;
+    let mut rec = [0u8; REC];
+    for (p, n) in part_recs {
+        let f = std::fs::File::open(p).map_err(|e| format!("{p}: {e}"))?;
+        let mut r = BufReader::with_capacity(4 << 20, f);
+        for _ in 0..n {
+            r.read_exact(&mut rec).map_err(|e| format!("{p}: {e}"))?;
+            if global_idx == next_pick {
+                let it = Sn3Item {
+                    p0: u(&rec, 0),
+                    p1: u(&rec, 8),
+                    pblk: u(&rec, 16),
+                    pturn: rec[24],
+                    c0: u(&rec, 32),
+                    c1: u(&rec, 40),
+                    cblk: u(&rec, 48),
+                    cturn: rec[56],
+                    cp: i32::from_le_bytes(rec[60..64].try_into().unwrap()) as f32,
+                    fallback: false,
+                };
+                out.push(it);
+                if fallback_every > 0 && (out.len() % fallback_every) == 0 {
+                    out.push(Sn3Item { fallback: true, ..it });
+                }
+                next_pick += stride;
+            }
+            global_idx += 1;
+        }
     }
     Ok(out)
 }
@@ -71,7 +113,7 @@ pub fn load_items(path: &str, max_n: usize, fallback_every: usize) -> Result<Vec
 /// Engine-identical lut quantization (tnn5.rs build: sh_dw pick + sh_grid loop).
 fn lut_i16_of(net: &crate::tnn5_train::Tnn5Net) -> Vec<i16> {
     let pick = |v: &[f32], lo: u8, hi: u8| -> u8 {
-        let m = v.iter().cloned().fold(0f32, f32::max).abs();
+        let m = max_abs(v);
         let mut best = lo;
         for sh in lo..=hi {
             if (m * (1u32 << sh) as f32).round() <= 32766.0 {
@@ -81,7 +123,7 @@ fn lut_i16_of(net: &crate::tnn5_train::Tnn5Net) -> Vec<i16> {
         best
     };
     let sh_dw = pick(&net.dw, 10, 14);
-    let ml = net.lut.iter().cloned().fold(0f32, f32::max).abs();
+    let ml = max_abs(&net.lut);
     let mut sh_grid = 6u8;
     for sg in 6..=10u8 {
         let sy = sg as i32 + sh_dw as i32 - 15;
@@ -303,7 +345,7 @@ fn build_graph(qat: Option<(f32, f32)>, lut: Arc<Vec<i16>>, shift_k: u32) -> (Mo
         let e_hi = (target - mu_sg).relu() - dhi.relu();
         let l_hi = ((e_hi.relu() * 0.98 + (e_hi * -1.0).relu() * 0.02) * wt).reduce_sum_batch();
         let e_lo = (mu_sg - target).relu() - dlo.relu();
-        let l_lo = ((e_lo.relu() * 0.02 + (e_lo * -1.0).relu() * 0.98) * wt).reduce_sum_batch();
+        let l_lo = ((e_lo.relu() * 0.98 + (e_lo * -1.0).relu() * 0.02) * wt).reduce_sum_batch();
         let l_dis = ((dis - (target - mu_sg).abs()).abs() * wt).reduce_sum_batch();
         let loss = l_mu + l_hi + l_lo + l_dis;
         (Some(loss), vec![("mu".to_string(), mu), ("dhi".to_string(), dhi), ("dlo".to_string(), dlo), ("dis".to_string(), dis)])
@@ -364,8 +406,7 @@ pub fn load_w(path: &str) -> Result<Sn3W, String> {
 }
 
 pub fn scales(w: &Sn3W) -> (f32, f32) {
-    let mx = |v: &[f32]| v.iter().cloned().fold(0f32, f32::max).abs();
-    ((mx(&w.hw) / 127.0).max(1e-6), (mx(&w.head) / 127.0).max(1e-6))
+    ((max_abs(&w.hw) / 127.0).max(1e-6), (max_abs(&w.head) / 127.0).max(1e-6))
 }
 
 /// Engine-exact quantized sim (mirrors SmallNet3::forward4 integer path from masters).
@@ -395,14 +436,12 @@ pub fn forward_qsim(w: &Sn3W, it: &Sn3Item, lut: &[i16], shift_k: u32, s_hw: f32
     for kk in 0..4 {
         let o = bk * 4 + kk;
         let mut s = 0f32;
-        let mut rowsum = 0i32;
         for j in 0..40 {
             let wq = (w.head[j * (4 * SN3_NB) + o] / s_head).round().clamp(-127.0, 127.0);
-            rowsum += wq as i32;
             s += pairq[j] as f32 * wq;
         }
         let hbias_q = (w.head[40 * (4 * SN3_NB) + o] / s_head).round().clamp(-127.0, 127.0);
-        let mut v = (s - 64.0 * rowsum as f32) * s_head / 127.0 + hbias_q * s_head;
+        let mut v = s * s_head / 127.0 + hbias_q * s_head;
         for j in 0..9 {
             v += w.headskip[j * (4 * SN3_NB) + o] * g[j];
         }
@@ -460,8 +499,10 @@ pub fn export_sn3(w: &Sn3W, shift_k: u32) -> Vec<u8> {
             out.push(qi8(w.head[c * (4 * SN3_NB) + o], s_head));
         }
     }
-    for &x in &w.headskip {
-        out.extend_from_slice(&x.to_le_bytes());
+    for o in 0..4 * SN3_NB {
+        for j in 0..9 {
+            out.extend_from_slice(&w.headskip[j * (4 * SN3_NB) + o].to_le_bytes());
+        }
     }
     for o in 0..4 * SN3_NB {
         let b = qi8(w.head[40 * (4 * SN3_NB) + o], s_head) as i8 as f32 * s_head;
@@ -503,16 +544,25 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err(format!("--trunk must be T5B4P (got {})", trunk.arch.name()));
     }
     let lut = Arc::new(lut_i16_of(&trunk));
-    let all = load_items(&pairs_path, max_pairs, 8)?;
+    let mut all = load_items(&pairs_path, max_pairs, 8)?;
     if all.len() < 1000 {
         return Err(format!("only {} items", all.len()));
     }
     let shift_k = calibrate_k(&all, &lut, 50_000);
     println!("[sn3] {} items (incl ~12% fallback) shift_k={shift_k} qat={qat_mode} experiment={:?}", all.len(), experiment);
-    let (mut train_rows, mut val_rows) = (Vec::new(), Vec::new());
-    for (i, r) in all.iter().enumerate() {
-        if i % 20 == 0 { val_rows.push(*r) } else { train_rows.push(*r) }
-    }
+    let mut val_rows = Vec::with_capacity(all.len() / 20 + 1);
+    let mut row_idx = 0usize;
+    all.retain(|r| {
+        let is_val = (row_idx % 20) == 0;
+        row_idx += 1;
+        if is_val {
+            val_rows.push(*r);
+            false
+        } else {
+            true
+        }
+    });
+    let train_rows = all;
     let n_train = train_rows.len();
     let init_w: Option<Sn3W> = if qat_mode {
         Some(load_w(&f("--init-weights").ok_or("--qat needs --init-weights <bin>")?)?)
@@ -546,7 +596,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         lr_schedule: Box::new(move |s| crate::gpu::lr_at(s.total_batches(), total_steps, lr, lr * 0.02, 100)),
         track_grad_norms: false,
     };
-    let (val_cb, out_cb, lut_cb) = (val_rows.clone(), format!("{out}/best_weights.bin"), lut.clone());
+    let (val_cb, out_cb, sn3_cb, stop_cb, lut_cb) = (
+        val_rows.clone(),
+        format!("{out}/best_weights.bin"),
+        format!("{out}/smallnet3.sn3"),
+        format!("{out}/STOP"),
+        lut.clone(),
+    );
     let mut best_mse = f64::MAX;
     let mut flat = 0usize;
     let reg_cb = reg.clone();
@@ -571,13 +627,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if mse + 1e-5 < best_mse {
             best_mse = mse;
             flat = 0;
-            let _ = std::fs::write(&out_cb, dump_w(&w));
+            let _ = write_atomic(&out_cb, &dump_w(&w));
+            if qat_mode {
+                let _ = write_atomic(&sn3_cb, &export_sn3(&w, shift_k));
+            }
         } else {
             flat += 1;
             if flat >= 4 {
                 eprintln!("[{tag}] EARLY STOP (LAWS C15) at sb {}: 4 epochs without val gain >= 1e-5; best {best_mse:.6}", step.superbatch());
                 std::process::exit(0);
             }
+        }
+        if std::path::Path::new(&stop_cb).exists() {
+            eprintln!("[{tag}] STOP file detected at sb {}; exiting cleanly with best {best_mse:.6}", step.superbatch());
+            std::process::exit(0);
         }
     })
     .map_err(|e| format!("{e:?}"))?;
@@ -590,10 +653,116 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if qat_mode {
         let sn3 = export_sn3(&bestw, shift_k);
         let p = format!("{out}/smallnet3.sn3");
-        std::fs::write(&p, &sn3).map_err(|e| e.to_string())?;
+        write_atomic(&p, &sn3)?;
         println!("[sn3] wrote {p} ({} B) sha256 {}", sn3.len(), crate::hash::file_label(&p));
-        let prov = format!("arch SN3 items {} train {} val {}\nval mse {mse:.6} viol_lo {vlo:.3} viol_hi {vhi:.3} slack_lo {slack:.2} dis_mae {dmae:.2} width {width:.1}\nshift_k {shift_k} scales {:?}\nk_hi 1.0 k_lo 1.0\nexperiment {}\n", all.len(), n_train, val_rows.len(), scales(&bestw), experiment.as_deref().unwrap_or("none"));
+        let prov = format!("arch SN3 items {} train {} val {}\nval mse {mse:.6} viol_lo {vlo:.3} viol_hi {vhi:.3} slack_lo {slack:.2} dis_mae {dmae:.2} width {width:.1}\nshift_k {shift_k} scales {:?}\nk_hi 1.0 k_lo 1.0\nexperiment {}\n", n_train + val_rows.len(), n_train, val_rows.len(), scales(&bestw), experiment.as_deref().unwrap_or("none"));
         std::fs::write(format!("{p}.prov"), prov).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mk_rec(seed: u64, cp: i32) -> [u8; REC] {
+        let mut r = [0u8; REC];
+        let p0 = (1u64 << 0) | (1u64 << 48);
+        let p1 = (1u64 << 6) | (1u64 << 42);
+        let c0 = p0 | (1u64 << (seed as usize % 7 + 8));
+        let c1 = p1 & !(1u64 << 6);
+        r[0..8].copy_from_slice(&p0.to_le_bytes());
+        r[8..16].copy_from_slice(&p1.to_le_bytes());
+        r[24] = 0;
+        r[32..40].copy_from_slice(&c0.to_le_bytes());
+        r[40..48].copy_from_slice(&c1.to_le_bytes());
+        r[56] = 1;
+        r[60..64].copy_from_slice(&cp.to_le_bytes());
+        r
+    }
+
+    #[test]
+    fn sn3_multipart_load_matches_single() {
+        let dir = std::env::temp_dir().join("sn3_multipart_test");
+        let _ = std::fs::create_dir_all(&dir);
+        let mut all_bytes = Vec::new();
+        for i in 0..42 {
+            all_bytes.extend_from_slice(&mk_rec(i as u64, (i as i32 - 20) * 17));
+        }
+        let f_all = dir.join("all.bin");
+        let f_p0 = dir.join("p0.bin");
+        let f_p1 = dir.join("p1.bin");
+        std::fs::write(&f_all, &all_bytes).unwrap();
+        std::fs::write(&f_p0, &all_bytes[..25 * REC]).unwrap();
+        std::fs::write(&f_p1, &all_bytes[25 * REC..]).unwrap();
+        let multi = format!("{},{}", f_p0.display(), f_p1.display());
+        for max_n in [100usize, 10usize] {
+            let a = load_items(f_all.to_str().unwrap(), max_n, 8).unwrap();
+            let b = load_items(&multi, max_n, 8).unwrap();
+            assert_eq!(a.len(), b.len());
+            for (x, y) in a.iter().zip(b.iter()) {
+                assert_eq!((x.p0, x.p1, x.pblk, x.pturn, x.c0, x.c1, x.cblk, x.cturn, x.cp.to_bits(), x.fallback),
+                           (y.p0, y.p1, y.pblk, y.pturn, y.c0, y.c1, y.cblk, y.cturn, y.cp.to_bits(), y.fallback));
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sn3_export_matches_qsim_and_engine() {
+        let mut s = 0x9E37_79B9_7F4A_7C15u64;
+        let mut rng = || -> f32 {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            ((s % 2001) as f32 - 1100.0) / 1000.0 // skewed negative to verify max_abs
+        };
+        let hw: Vec<f32> = (0..SN3_H * 97).map(|_| rng() * 0.25).collect();
+        let head: Vec<f32> = (0..4 * SN3_NB * 41).map(|_| rng() * 0.15).collect();
+        let headskip: Vec<f32> = (0..4 * SN3_NB * 9).map(|_| rng() * 0.3).collect();
+        let w = Sn3W { hw, head, headskip };
+        let lut: Vec<i16> = (0..3321 * 32).map(|i| ((i * 19 % 501) as i16) - 250).collect();
+        let shift_k = 6u32;
+        let (s_hw, s_head) = scales(&w);
+        assert!(s_hw > 0.25 / 127.0 * 1.04, "negative weights must determine scale");
+        let sn3_bytes = export_sn3(&w, shift_k);
+        let eng = titanium::smallnet::SmallNet3::parse(&sn3_bytes).expect("engine parses export");
+
+        let p0 = (1u64 << 0) | (1u64 << 48);
+        let p1 = (1u64 << 6) | (1u64 << 42);
+        let c0 = p0 | (1u64 << 1);
+        let c1 = p1;
+        let pb = Board::from_occ(p0, p1, 0, 0);
+        let cb = Board::from_occ(c0, c1, 0, 1);
+
+        let fill_buf = |b: &Board| -> titanium::tnn5::LazyBuf3 {
+            let mut buf = titanium::tnn5::LazyBuf3::new(32);
+            let mut ids0 = [0u16; 49];
+            let mut ids1 = [0u16; 49];
+            titanium::pat3::extract_49_border_d4(b.occ[0], b.occ[1], &mut ids0);
+            titanium::pat3::extract_49_border_d4(b.occ[1], b.occ[0], &mut ids1);
+            for sq in 0..49 {
+                buf.emb[sq * 32..(sq + 1) * 32].copy_from_slice(&lut[ids0[sq] as usize * 32..(ids0[sq] as usize + 1) * 32]);
+                buf.emb[(49 + sq) * 32..(49 + sq + 1) * 32].copy_from_slice(&lut[ids1[sq] as usize * 32..(ids1[sq] as usize + 1) * 32]);
+            }
+            buf.occ0 = b.occ[0];
+            buf.occ1 = b.occ[1];
+            buf.blk = b.blockers;
+            buf.turn = b.turn;
+            buf.valid = true;
+            buf
+        };
+        let pbuf = fill_buf(&pb);
+        let cbuf = fill_buf(&cb);
+
+        for fallback in [false, true] {
+            let item = Sn3Item { p0, p1, pblk: 0, pturn: 0, c0, c1, cblk: 0, cturn: 1, cp: 123.0, fallback };
+            let q = forward_qsim(&w, &item, &lut, shift_k, s_hw, s_head);
+            let dirty = if fallback { (1u64 << 49) - 1 } else { dirty_of(&item) };
+            let e = eng.forward4(&cbuf, if fallback { None } else { Some(&pbuf) }, &cb, dirty);
+            for (a, b) in [(q.0, e.0), (q.1, e.1), (q.2, e.2), (q.3, e.3)] {
+                assert!((a - b).abs() < 1e-5, "qsim {a} vs engine {b} (fallback={fallback})");
+            }
+        }
+    }
 }
