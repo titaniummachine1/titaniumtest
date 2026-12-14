@@ -40,6 +40,10 @@ pub struct PolItem {
     pub cheb: u8,
     pub recapture: u8, // opp stones that would flip back on dest after our move (cheap proxy: opp neighbours of dest)
     pub target: bool,
+    /// true when this item's position had no parent transition (root/full-refresh semantics)
+    pub fallback: bool,
+    /// true when target dest lies inside dirty = box1(parent XOR child) (false for fallback rows' dests is meaningless; fallback=true set instead)
+    pub dest_dirty: bool,
 }
 
 fn sq_xy(sq: u8) -> (i32, i32) {
@@ -49,6 +53,16 @@ fn sq_xy(sq: u8) -> (i32, i32) {
 /// Build deduped move items for one position. Clones collapse to one item per dest
 /// (from=-1); jumps keep (from,to). Target matches pv0 token ("e2d4" uai-style).
 pub fn items_for(b: &Board, pv0: &str, pos_id: u32, out: &mut Vec<PolItem>) {
+    items_for_parent(b, None, pv0, pos_id, out)
+}
+
+/// Same with parent board for dirty/dest_dirty derivation (parent None => fallback row).
+pub fn items_for_parent(b: &Board, parent: Option<&Board>, pv0: &str, pos_id: u32, out: &mut Vec<PolItem>) {
+    let dirty: u64 = match parent {
+        Some(p) => box1((b.occ[0] ^ p.occ[0]) | (b.occ[1] ^ p.occ[1]) | (b.blockers ^ p.blockers)),
+        None => u64::MAX,
+    };
+    let fallback = parent.is_none();
     let empty = b.empty();
     let me = b.occ[b.turn as usize];
     let opp = b.occ[(b.turn ^ 1) as usize];
@@ -94,6 +108,8 @@ pub fn items_for(b: &Board, pv0: &str, pos_id: u32, out: &mut Vec<PolItem>) {
             cheb,
             recapture: flips,
             target,
+            fallback,
+            dest_dirty: (dirty >> to) & 1 == 1,
         });
         let _ = me;
     }
@@ -133,7 +149,7 @@ pub fn load_items(paths: &[String], max_pos: usize) -> Result<Vec<PolItem>, Stri
                     continue;
                 }
                 let before_len = items.len();
-                items_for(&boards[i], &pv0, pos_id, &mut items);
+                items_for_parent(&boards[i], if i > 0 { Some(&boards[i - 1]) } else { None }, &pv0, pos_id, &mut items);
                 if items.len() > before_len && items[before_len..].iter().any(|it| it.target) {
                     pos_id += 1;
                 } else {

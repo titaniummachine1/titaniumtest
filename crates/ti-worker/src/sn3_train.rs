@@ -558,6 +558,16 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let (mse, vlo, vhi, slack, dmae, width) = validate(&w, &val_cb, &lut_cb, shift_k, s_hw, s_head);
         let tag = if qat_mode { "sn3-qat" } else { "sn3" };
         println!("[{tag}] sb {} val mse {mse:.6} viol lo {vlo:.2}% hi {vhi:.2}% slacklo {slack:.1}cp disMAE {dmae:.1}cp width {width:.0}cp", step.superbatch());
+        if qat_mode {
+            let (fb_rows, tr_rows): (Vec<_>, Vec<_>) = val_cb.iter().partition(|r| r.fallback);
+            if !fb_rows.is_empty() && !tr_rows.is_empty() {
+                let f: Vec<Sn3Item> = fb_rows.into_iter().copied().collect();
+                let t: Vec<Sn3Item> = tr_rows.into_iter().copied().collect();
+                let (fm, fvlo, _, _, fdis, _) = validate(&w, &f, &lut_cb, shift_k, s_hw, s_head);
+                let (tm, tvlo, _, _, tdis, _) = validate(&w, &t, &lut_cb, shift_k, s_hw, s_head);
+                println!("[{tag}] split fallback mse {fm:.6} viollo {fvlo:.2}% disMAE {fdis:.1}cp | transition mse {tm:.6} viollo {tvlo:.2}% disMAE {tdis:.1}cp");
+            }
+        }
         if mse + 1e-5 < best_mse {
             best_mse = mse;
             flat = 0;

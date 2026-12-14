@@ -359,6 +359,45 @@ pub fn logit_cpu(w: &Pol3W, lut: &[f32], r: &PolItem) -> f32 {
     dot(&w.ws, es) + dot(&w.wd, ed) + inter + w.flipb[r.flips.min(8) as usize] + w.distb[r.cheb.min(6) as usize] + dot(&w.wjc, &cheap) + w.wo_d[od] + w.wo_s[os] + w.bj
 }
 
+/// Split metrics: (overall, transition, fallback, clean-best, dirty-best) each (top1%, top3%, mrr).
+pub fn ordering_metrics_split(w: &Pol3W, lut: &[f32], items: &[PolItem]) -> [(f64, f64, f64); 5] {
+    let sel = |pred: &dyn Fn(&[PolItem]) -> bool| -> (f64, f64, f64) {
+        let (mut t1, mut t3, mut rr, mut npos) = (0u64, 0u64, 0f64, 0u64);
+        let mut i = 0usize;
+        while i < items.len() {
+            let mut j = i + 1;
+            while j < items.len() && items[j].pos_id == items[i].pos_id {
+                j += 1;
+            }
+            let grp = &items[i..j];
+            if pred(grp) {
+                if let Some(tpos) = grp.iter().position(|x| x.target) {
+                    let tl = logit_cpu(w, lut, &grp[tpos]);
+                    let rank = 1 + grp.iter().filter(|x| !x.target && logit_cpu(w, lut, x) > tl).count();
+                    if rank == 1 {
+                        t1 += 1;
+                    }
+                    if rank <= 3 {
+                        t3 += 1;
+                    }
+                    rr += 1.0 / rank as f64;
+                    npos += 1;
+                }
+            }
+            i = j;
+        }
+        let n = npos.max(1) as f64;
+        (100.0 * t1 as f64 / n, 100.0 * t3 as f64 / n, rr / n)
+    };
+    [
+        sel(&|_| true),
+        sel(&|g: &[PolItem]| !g[0].fallback),
+        sel(&|g: &[PolItem]| g[0].fallback),
+        sel(&|g: &[PolItem]| !g[0].fallback && g.iter().find(|x| x.target).map(|t| !t.dest_dirty).unwrap_or(false)),
+        sel(&|g: &[PolItem]| !g[0].fallback && g.iter().find(|x| x.target).map(|t| t.dest_dirty).unwrap_or(false)),
+    ]
+}
+
 pub fn ordering_metrics(w: &Pol3W, lut: &[f32], items: &[PolItem]) -> (f64, f64, f64) {
     let (mut t1, mut t3, mut rr, mut npos) = (0u64, 0u64, 0f64, 0u64);
     let mut i = 0usize;
@@ -554,6 +593,13 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let score = -(t1 + mrr * 10.0);
         let tag = if qat_mode { "pol3-qat" } else { "pol3" };
         println!("[{tag}] sb {} val top1 {t1:.2}% top3 {t3:.2}% mrr {mrr:.4}", step.superbatch());
+        if qat_mode {
+            let sp = ordering_metrics_split(&w, &lut_cb, &val_cb);
+            println!(
+                "[{tag}] split trans top1 {:.2}% | fallback top1 {:.2}% | clean-best top1 {:.2}% | dirty-best top1 {:.2}%",
+                sp[1].0, sp[2].0, sp[3].0, sp[4].0
+            );
+        }
         if score < best {
             best = score;
             flat = 0;
@@ -570,6 +616,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let bestw = load_w(&format!("{out}/best_weights.bin"))?;
     let (t1, t3, mrr) = ordering_metrics(&bestw, &lut, &val_rows);
     println!("[pol3] done val top1 {t1:.2}% top3 {t3:.2}% mrr {mrr:.4} ({} items)", val_rows.len());
+    let sp = ordering_metrics_split(&bestw, &lut, &val_rows);
+    println!(
+        "[pol3] split: transition top1 {:.2}% top3 {:.2}% | fallback top1 {:.2}% top3 {:.2}% | clean-best top1 {:.2}% | dirty-best top1 {:.2}%",
+        sp[1].0, sp[1].1, sp[2].0, sp[2].1, sp[3].0, sp[4].0
+    );
     if qat_mode {
         let tpol = export_tpol9(&bestw, inv_grid);
         let p = format!("{out}/policy3.tpol9");

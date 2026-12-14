@@ -213,6 +213,28 @@ pub fn run(args: &[String]) -> Result<(), String> {
             }
         }
     }
+    // Stratification (D2382): skip trivial endgames / low-branching positions where
+    // ordering barely matters; spend the node budget where tree size is decided.
+    let min_empties: usize = crate::flag_u64(args, "--min-empties").unwrap_or(10) as usize;
+    let min_moves: usize = crate::flag_u64(args, "--min-moves").unwrap_or(12) as usize;
+    let before = jobs.len();
+    jobs.retain(|j| {
+        let empties = 49 - (j.c0 | j.c1).count_ones() as usize;
+        if empties < min_empties {
+            return false;
+        }
+        let b = Board::from_occ(j.c0, j.c1, 0, j.ct);
+        let mut seen: HashSet<(u64, u64)> = HashSet::new();
+        for m in b.legal_moves().iter() {
+            if m.is_pass() {
+                continue;
+            }
+            let nc = b.make(m);
+            seen.insert((nc.occ[0], nc.occ[1]));
+        }
+        seen.len() >= min_moves
+    });
+    eprintln!("[rootq] stratified: {} jobs kept of {before} (empties>={min_empties}, unique moves>={min_moves})", jobs.len());
     eprintln!("[rootq] {} jobs ({} fallback), {} threads, {} nodes/move", jobs.len(), jobs.iter().filter(|j| j.fallback).count(), threads, nodes);
     // resume: collect done child keys
     let mut done_keys: HashSet<(u64, u64, u8)> = HashSet::new();
