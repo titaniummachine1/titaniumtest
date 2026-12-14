@@ -27,6 +27,7 @@ mod gpu_tnn5;
 #[cfg(feature = "gpu")]
 mod gpu_tsn4;
 mod globals30;
+mod pol2_train;
 mod sn2_train;
 mod tnn5_train;
 mod tsn4;
@@ -810,6 +811,15 @@ fn run_train_subcmd(args: &[String]) -> ExitCode {
         Some("upscale-t5b") => return tnn5_train::run_upscale_t5b(&args[1..]),
         Some("convert5") => return tnn5_train::run_convert5(&args[1..]),
         Some("convert6") => return tnn5_train::run_convert6(&args[1..]),
+        Some("policy2") => {
+            return match pol2_train::run(&args[1..]) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("policy2: {e}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
         Some("smallnet2") => {
             return match sn2_train::run(&args[1..]) {
                 Ok(()) => std::process::ExitCode::SUCCESS,
