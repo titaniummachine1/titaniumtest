@@ -30,6 +30,8 @@ mod globals30;
 #[cfg(feature = "gpu")]
 mod pol2_train;
 #[cfg(feature = "gpu")]
+mod pol3_train;
+#[cfg(feature = "gpu")]
 mod sn2_train;
 #[cfg(feature = "gpu")]
 mod sn3_train;
@@ -821,6 +823,16 @@ fn run_train_subcmd(args: &[String]) -> ExitCode {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("policy2: {e}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+        #[cfg(feature = "gpu")]
+        Some("pol3") => {
+            return match pol3_train::run(&args[1..]) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("pol3: {e}");
                     std::process::ExitCode::FAILURE
                 }
             };
