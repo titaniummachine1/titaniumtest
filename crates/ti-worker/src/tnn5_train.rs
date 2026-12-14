@@ -1319,7 +1319,18 @@ pub fn export_tnn5(args: &[String]) -> Result<(), String> {
         crate::hash::file_label(&out)
     );
 
-    let eng = Nnue::load(&out).map_err(|e| format!("ENGINE REJECTED TNN5: {e}"))?;
+    // The pinned titanium rev (mainclean patch) predates the pair/DW-pair nets and
+    // rejects T5B3/T5B4 files. For pair archs, skip the in-hub engine verify LOUDLY
+    // (the exp engine bench is the real load/forward proof before any gate);
+    // non-pair archs still fail hard on rejection.
+    let eng = match Nnue::load(&out) {
+        Ok(e) => Some(e),
+        Err(e) if net.pair => {
+            println!("[export-tnn5] WARNING: pinned titanium rev cannot load pair arch {} ({e}); engine verify SKIPPED in hub - verify {out} with the exp engine before gating", net.arch.name());
+            None
+        }
+        Err(e) => return Err(format!("ENGINE REJECTED TNN5: {e}")),
+    };
     let mut t2 = Tdat::open(&data)?;
     let mut rows_v = Vec::new();
     let nblk = (t2.rows / BLOCK).max(1);
@@ -1329,6 +1340,7 @@ pub fn export_tnn5(args: &[String]) -> Result<(), String> {
     let (mut wf, mut wq, mut wd) = (0f32, 0f32, 0i32);
     let dim = net.out_in();
     for r in &rows_v {
+        let Some(eng) = eng.as_ref() else { break };
         let b = mapper::board_of(r, 0);
         let fw = net.forward_full(&b);
         wf = wf.max((fw.y - eng.forward_f32(&b, 0.0)).abs());
@@ -1355,13 +1367,17 @@ pub fn export_tnn5(args: &[String]) -> Result<(), String> {
         let want = ((400.0 * d.max(0.0)).round() as i32).clamp(0, 30000);
         wd = wd.max((want - dis).abs());
     }
-    println!(
-        "[export-tnn5] ENGINE LOADS IT. {} rows: hub vs engine f32 max {:.1e}; quantised eval vs f32 max {:.1} cp; dis head hub vs engine max {} cp",
-        rows_v.len(),
-        wf,
-        wq,
-        wd
-    );
+    if eng.is_some() {
+        println!(
+            "[export-tnn5] ENGINE LOADS IT. {} rows: hub vs engine f32 max {:.1e}; quantised eval vs f32 max {:.1} cp; dis head hub vs engine max {} cp",
+            rows_v.len(),
+            wf,
+            wq,
+            wd
+        );
+    } else {
+        println!("[export-tnn5] ENGINE VERIFY SKIPPED (pair arch, pinned titanium rev) - exp-engine load proof required before gating");
+    }
     if wf > 1e-3 {
         return Err("hub forward != engine f32 forward on the exported TNN5 file".into());
     }

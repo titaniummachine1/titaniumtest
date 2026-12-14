@@ -188,7 +188,11 @@ fn run_export_inner(args: &[String]) -> Result<(), String> {
     let rows = crate::flag_u64(args, "--rows").unwrap_or(200_000) as usize;
     let l2 = crate::flag_f64(args, "--l2").unwrap_or(1.0);
     let src_bytes = std::fs::read(&net_path).map_err(|e| format!("{net_path}: {e}"))?;
-    if titanium::tnn5::Tnn5::is_tnn5_magic(&src_bytes) {
+    // The pinned titanium rev (mainclean patch) only knows T5A/T5B1 magics; the
+    // hub's own T5B2/T5B3/T5B4 (pair / DW-pair) magics must route here too.
+    let pair_magic = src_bytes.len() >= 4
+        && (&src_bytes[0..4] == b"T5B2" || &src_bytes[0..4] == crate::tnn5_train::T5B3_MAGIC || &src_bytes[0..4] == crate::tnn5_train::T5B4_MAGIC);
+    if titanium::tnn5::Tnn5::is_tnn5_magic(&src_bytes) || pair_magic {
         return crate::tnn5_train::export_tnn5(args);
     }
     let src_sha = crate::hash::short_hex(&src_bytes);
