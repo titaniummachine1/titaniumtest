@@ -444,6 +444,11 @@ pub fn insight(games: &[Game]) -> Option<String> {
         out.push('\n');
         out.push_str(&it_blk);
     }
+    let lad_blk = insight_depth_ladder(games);
+    if !lad_blk.is_empty() {
+        out.push('\n');
+        out.push_str(&lad_blk);
+    }
     Some(out)
 }
 
@@ -1039,6 +1044,102 @@ fn insight_iters(games: &[Game]) -> String {
             gc, gb, dlns[0][d].1, dlns[1][d].1
         );
         prev_geo = [Some(gc), Some(gb)];
+    }
+    out.trim_end().to_string()
+}
+
+/// Within-engine depth convergence (D2365/D2366): games.jsonl alternates cand/base
+/// by ply, so cand@d vs base@d within one game is NOT the same FEN. Instead, per move
+/// compare each engine's own completed iteration at depth d against its final adopted
+/// iteration (d vs d_max): PV0 flip rate + score MAE, by depth and by ply phase
+/// (opening <40, midgame 40-79, endgame 80+). Lower flip/MAE at fixed d = the engine
+/// has already converged to its deep answer shallower (intelligence per ply).
+fn insight_depth_ladder(games: &[Game]) -> String {
+    const DMAX: usize = 16;
+    // phase: 0 opening ply<40, 1 midgame 40..80, 2 endgame 80+
+    // agg[e][p]: [flips, n_pv, mae_sum, mae_n]
+    let mut by_phase = [[[0.0f64; 4]; 3]; 2];
+    // by depth (pooled phases), depths 2..=14: [flips, n, mae_sum, mae_n] per engine
+    let mut by_depth = [[[0.0f64; 4]; 2]; DMAX + 1];
+    let mut moves_used = 0u64;
+    for g in games {
+        for r in &g.moves {
+            let who = match r.mover.as_str() {
+                "candidate" => 0usize,
+                "baseline" => 1usize,
+                _ => continue,
+            };
+            if r.iters.len() < 3 {
+                continue;
+            }
+            moves_used += 1;
+            let reference = r.iters.last().unwrap();
+            let dmax = reference.depth;
+            let phase = if r.ply < 40 {
+                0
+            } else if r.ply < 80 {
+                1
+            } else {
+                2
+            };
+            for it in &r.iters {
+                if it.depth < 2 || it.depth >= dmax {
+                    continue;
+                }
+                let d = it.depth as usize;
+                if d <= DMAX && !it.pv0.is_empty() && !reference.pv0.is_empty() {
+                    let flip = if pv_mv_matches(&it.pv0, &reference.pv0) { 0.0 } else { 1.0 };
+                    by_phase[who][phase][0] += flip;
+                    by_phase[who][phase][1] += 1.0;
+                    by_depth[d][who][0] += flip;
+                    by_depth[d][who][1] += 1.0;
+                }
+                if it.mate.is_none() && reference.mate.is_none() {
+                    if let (Some(sa), Some(sb)) = (it.score, reference.score) {
+                        if sa.abs() <= 1500 && sb.abs() <= 1500 {
+                    let e = (sa - sb).abs() as f64;
+                    by_phase[who][phase][2] += e;
+                    by_phase[who][phase][3] += 1.0;
+                    if d <= DMAX {
+                        by_depth[d][who][2] += e;
+                        by_depth[d][who][3] += 1.0;
+                    }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if moves_used < 500 {
+        return String::new();
+    }
+    let pct = |a: f64, n: f64| if n > 0.0 { format!("{:.1}%", 100.0 * a / n) } else { "-".into() };
+    let mae = |s: f64, n: f64| if n > 0.0 { format!("{:.1}", s / n) } else { "-".into() };
+    let mut out = String::from("  depth convergence (within-engine, iteration d vs final d_max; PV0 flip% / scoreMAE):\n");
+    for (e, name) in [(0usize, "candidate"), (1usize, "baseline ")] {
+        for (p, pname) in [(0usize, "opening ply<40 "), (1usize, "midgame 40-79"), (2usize, "endgame ply80+")] {
+            let a = &by_phase[e][p];
+            if a[1] < 100.0 {
+                continue;
+            }
+            out += &format!("    {name} {pname} flip {} | mae {} | n={:.0}\n", pct(a[0], a[1]), mae(a[2], a[3]), a[1]);
+        }
+    }
+    out += "    by depth (all phases):\n";
+    for d in 2..=14usize {
+        let (c, b) = (&by_depth[d][0], &by_depth[d][1]);
+        if c[1] < 100.0 || b[1] < 100.0 {
+            continue;
+        }
+        out += &format!(
+            "    d={d:<2} cand flip {} mae {} | base flip {} mae {} | n={:.0}/{:.0}\n",
+            pct(c[0], c[1]),
+            mae(c[2], c[3]),
+            pct(b[0], b[1]),
+            mae(b[2], b[3]),
+            c[1],
+            b[1]
+        );
     }
     out.trim_end().to_string()
 }
@@ -1973,6 +2074,7 @@ mod tests {
         assert!(rep.contains("calibrated WDL & variance analysis"));
         assert!(rep.contains("PV dictation & adversarial surprise"));
         assert!(rep.contains("per-depth search telemetry & EBF"));
+        assert!(rep.contains("depth convergence"), "{rep}");
         assert!(rep.contains("d=3  geoN cand"));
 
         // Verify small-sample support (< 50 pairs) for both insight() and insight_nnue_buckets().
