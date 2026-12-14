@@ -4885,6 +4885,13 @@ fn pool_d4_group(cm: u64, co: u64, group: &[Rec], conflicts: &mut u64) -> Rec {
     let mut best_proof_key = (false, 0u8, i32::MIN);
     let mut seen_win_proof = false;
     let mut seen_loss_proof = false;
+    // D2378 move pooling: wsum-weighted majority over canonical-frame packed moves
+    // (rows arrive already transformed at shard write). Proof override below wins for best.
+    let mut mv_counts: std::collections::HashMap<u16, f64> = std::collections::HashMap::new();
+    let mut played_counts: std::collections::HashMap<u16, f64> = std::collections::HashMap::new();
+    let majority = |m: &std::collections::HashMap<u16, f64>| -> u16 {
+        m.iter().max_by(|a, b| a.1.partial_cmp(b.1).unwrap().then(b.0.cmp(a.0))).map(|(&k, _)| k).unwrap_or(0)
+    };
 
     for r in group {
         let w = if r.wsum.is_finite() && r.wsum > 0.0 { r.wsum as f64 } else { 1.0 };
@@ -4905,6 +4912,12 @@ fn pool_d4_group(cm: u64, co: u64, group: &[Rec], conflicts: &mut u64) -> Rec {
         if r.cp5k.is_finite() && r.cp5k != 0.0 && (tr > best_cp5k_rank || best_cp5k == 0.0) {
             best_cp5k_rank = tr;
             best_cp5k = r.cp5k;
+        }
+        if r.best_mv != 0 {
+            *mv_counts.entry(r.best_mv).or_insert(0.0) += w;
+        }
+        if r.played_mv != 0 {
+            *played_counts.entry(r.played_mv).or_insert(0.0) += w;
         }
         if r.proof_kind != 0 || r.cp.abs() >= 98_000.0 {
             if r.cp > 0.0 {
@@ -4948,8 +4961,8 @@ fn pool_d4_group(cm: u64, co: u64, group: &[Rec], conflicts: &mut u64) -> Rec {
             proof_kind: pr.proof_kind,
             relabel_src: pr.relabel_src,
             ti_clash: pr.ti_clash,
-            best_mv: pr.best_mv,
-            played_mv: pr.played_mv,
+            best_mv: if pr.best_mv != 0 { pr.best_mv } else { majority(&mv_counts) },
+            played_mv: majority(&played_counts),
         };
     }
     let outcome = (wo_tot / w_tot.max(1e-6)).clamp(0.0, 1.0) as f32;
@@ -4967,8 +4980,8 @@ fn pool_d4_group(cm: u64, co: u64, group: &[Rec], conflicts: &mut u64) -> Rec {
         proof_kind: 0,
         relabel_src: best_cp_rec.relabel_src,
         ti_clash: best_cp_rec.ti_clash,
-        best_mv: best_cp_rec.best_mv,
-        played_mv: best_cp_rec.played_mv,
+        best_mv: majority(&mv_counts),
+        played_mv: majority(&played_counts),
     }
 }
 
