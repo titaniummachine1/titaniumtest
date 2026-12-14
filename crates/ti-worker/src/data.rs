@@ -26,6 +26,55 @@ pub struct Rec {
     pub proof_kind: u8,
     pub relabel_src: u8,
     pub ti_clash: u8,
+    /// Packed 12-bit moves in bytes 45..47 (D2373 schema): 0 = unset (legacy zero-filled),
+    /// clone(d) = (62<<6)|d, jump(o,d) = (o<<6)|d, pass = 0xFFF. See pack12/unpack12.
+    pub best_mv: u16,
+    pub played_mv: u16,
+}
+
+/// Pack a move into 12 bits: clone = (62<<6)|to, jump = (from<<6)|to, pass = 0xFFF, unset sentinel caller-side = 0.
+pub fn pack12(from: i16, to: u8, is_clone: bool, is_pass: bool) -> u16 {
+    if is_pass {
+        return 0xFFF;
+    }
+    if is_clone {
+        return ((62u16) << 6) | to as u16;
+    }
+    (((from.max(0) as u16) << 6) | to as u16) & 0xFFF
+}
+
+/// Unpack 12-bit move: (from or -1 for clone, to, is_clone, is_pass). 0 = unset.
+pub fn unpack12(p: u16) -> (i16, u8, bool, bool) {
+    if p == 0 {
+        return (-2, 0, false, false);
+    }
+    if p == 0xFFF {
+        return (63, 63, false, true);
+    }
+    let from = (p >> 6) as i16;
+    let to = (p & 63) as u8;
+    if from == 62 {
+        (-1, to, true, false)
+    } else {
+        (from, to, false, false)
+    }
+}
+
+/// Pack a UAI move token ("g1f3" / "0000") into 12 bits; "" -> 0 (unset).
+pub fn pack_uai12(tok: &str) -> u16 {
+    let b = tok.as_bytes();
+    if b.len() < 4 || tok == "0000" {
+        return if tok == "0000" { 0xFFF } else { 0 };
+    }
+    let sq = |c: u8, r: u8| -> i32 { ((r - b'1') as i32) * 7 + (c - b'a') as i32 };
+    let (f, t) = (sq(b[0], b[1]), sq(b[2], b[3]));
+    if !(0..49).contains(&f) || !(0..49).contains(&t) {
+        return 0;
+    }
+    let (fr, fc) = (f / 7, f % 7);
+    let (tr, tc) = (t / 7, t % 7);
+    let cheb = (fr - tr).abs().max(fc - tc).abs();
+    pack12(f as i16, t as u8, cheb == 1, false)
 }
 
 impl Rec {
@@ -44,6 +93,10 @@ impl Rec {
         b[42] = self.proof_kind;
         b[43] = self.relabel_src;
         b[44] = self.ti_clash;
+        let moves24 = self.best_mv as u32 | ((self.played_mv as u32) << 12);
+        b[45] = (moves24 & 0xFF) as u8;
+        b[46] = ((moves24 >> 8) & 0xFF) as u8;
+        b[47] = ((moves24 >> 16) & 0xFF) as u8;
         b
     }
     pub fn from_bytes(b: &[u8]) -> Rec {
@@ -63,6 +116,8 @@ impl Rec {
             proof_kind: b[42],
             relabel_src: b[43],
             ti_clash: b[44],
+            best_mv: (u32::from_le_bytes([b[45], b[46], b[47], 0]) & 0xFFF) as u16,
+            played_mv: ((u32::from_le_bytes([b[45], b[46], b[47], 0]) >> 12) & 0xFFF) as u16,
         }
     }
 }
@@ -314,6 +369,8 @@ pub fn pack(npz_path: &str, out_stem: &str) -> Result<(usize, String), String> {
                 proof_kind: bufs[8][i],
                 relabel_src: bufs[9][i],
                 ti_clash: bufs[10][i],
+                best_mv: 0,
+                played_mv: 0,
             };
             w_t.write_all(&r.to_bytes()).map_err(|e| e.to_string())?;
             w_k.write_all(&bufs[11][i * 8..i * 8 + 8]).map_err(|e| e.to_string())?;

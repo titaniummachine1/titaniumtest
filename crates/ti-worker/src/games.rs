@@ -1834,6 +1834,8 @@ pub fn run_harvest(args: &[String]) -> ExitCode {
                         proof_kind: if r.mate.is_some() { 4 } else { 0 },
                         relabel_src: 4,
                         ti_clash: 0,
+                        best_mv: r.iters.last().and_then(|it| it.pv0.split_whitespace().next()).map(crate::data::pack_uai12).unwrap_or(0),
+                        played_mv: crate::data::pack_uai12(&r.mv),
                     });
                 }
             }

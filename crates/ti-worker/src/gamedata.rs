@@ -784,6 +784,11 @@ pub fn run_games_tdat(args: &[String]) -> ExitCode {
                 n_best += 1;
                 let cp: i32 = dec_score(best_label.expect("no_row covers a missing label"));
                 let outcome = if b.turn == 0 { o0 } else { 1.0 - o0 };
+                let best_mv = labels
+                    .get(pi)
+                    .and_then(|&(lc, _)| titanium::ttcodec::decode_move(&b, lc & 0x3ff))
+                    .map(|m| crate::data::pack12(m.from as i16, m.to, m.is_clone(), m.is_pass()))
+                    .unwrap_or(0);
                 let rec = crate::data::Rec {
                     occ0: b.occ[0],
                     occ1: b.occ[1],
@@ -799,6 +804,8 @@ pub fn run_games_tdat(args: &[String]) -> ExitCode {
                     proof_kind: 0,
                     relabel_src: src,
                     ti_clash: 0,
+                    best_mv,
+                    played_mv: crate::data::pack12(mv.from as i16, mv.to, mv.is_clone(), mv.is_pass()),
                 };
                 w.write_all(&rec.to_bytes()).map_err(|e| e.to_string())?;
                 row += 1;
@@ -4887,6 +4894,8 @@ fn pool_d4_group(cm: u64, co: u64, group: &[Rec], conflicts: &mut u64) -> Rec {
             proof_kind: pr.proof_kind,
             relabel_src: pr.relabel_src,
             ti_clash: pr.ti_clash,
+            best_mv: pr.best_mv,
+            played_mv: pr.played_mv,
         };
     }
     let outcome = (wo_tot / w_tot.max(1e-6)).clamp(0.0, 1.0) as f32;
@@ -4904,6 +4913,8 @@ fn pool_d4_group(cm: u64, co: u64, group: &[Rec], conflicts: &mut u64) -> Rec {
         proof_kind: 0,
         relabel_src: best_cp_rec.relabel_src,
         ti_clash: best_cp_rec.ti_clash,
+        best_mv: best_cp_rec.best_mv,
+        played_mv: best_cp_rec.played_mv,
     }
 }
 

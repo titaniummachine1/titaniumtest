@@ -289,6 +289,7 @@ pub(crate) fn proven_mate_rec(b: &Board, score: i32) -> crate::data::Rec {
         proof_kind: 6,
         relabel_src: 6,
         ti_clash: 0,
+        best_mv: 0, played_mv: 0,
     }
 }
 
