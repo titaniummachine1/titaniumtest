@@ -694,12 +694,12 @@ extern "C" __global__ void t5b_front_pair_fwd(
         s_red[9][st][lc] = q4;
         __syncthreads();
 
-        if (st < 10) {
+        for (int reg = st; reg < 10; reg += ST) {
             float sum = 0.0f;
             for (int j = 0; j < ST; ++j) {
-                sum += s_red[st][j][lc];
+                sum += s_red[reg][j][lc];
             }
-            pooled[b * (10 * W) + st * W + c] = sum;
+            pooled[b * (10 * W) + reg * W + c] = sum;
         }
         __syncthreads();
     }
