@@ -929,12 +929,12 @@ pub fn run_sn4_pcgrad(c: GpuCfg, lam_max: f32, mask16: bool) -> Result<(), Strin
         let sf = crate::gpusf::SfParams { reg: reg.clone(), ..Default::default() };
         let p = crate::gpumuon::MuonSfParams { sf, shapes, muon_lr, lr0: c.lr, mom };
         let opt = Optimiser::<_, crate::gpumuon::MuonSfAdamW<_>>::new(defn_big, weights, device.clone(), p).map_err(|e| format!("{e:?}"))?;
-        return sn4_pcgrad_loop(opt, c, base, mapper, reg, teacher, defn_small, device, mask16);
+        return sn4_pcgrad_loop(opt, c, base, mapper, reg, teacher, defn_small, device, lam_max, mask16);
     }
     if c.sf {
         let p = crate::gpusf::SfParams { reg: reg.clone(), ..Default::default() };
         let opt = Optimiser::<_, crate::gpusf::SfAdamW<_>>::new(defn_big, weights, device.clone(), p).map_err(|e| format!("{e:?}"))?;
-        return sn4_pcgrad_loop(opt, c, base, mapper, reg, teacher, defn_small, device, mask16);
+        return sn4_pcgrad_loop(opt, c, base, mapper, reg, teacher, defn_small, device, lam_max, mask16);
     }
     Err("--sn4-pcgrad v1 requires --opt muon (or sfadamw)".into())
 }
@@ -948,6 +948,7 @@ fn sn4_pcgrad_loop<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
     teacher: Option<Arc<Nnue>>,
     defn_small: ModelDefinition,
     device: Arc<Device<G>>,
+    lam_max: f32,
     mask16: bool,
 ) -> Result<(), String> {
     use bullet_gpu::buffer::{Buffer, SyncOnValue};
@@ -967,36 +968,36 @@ fn sn4_pcgrad_loop<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
     // Tensor maps per backward (distinct grad buffers, shared weight buffers).
     let fmap_big = fdef_big.map();
     let fmap_small = fdef_small.map();
-    let mut tensor_big: TensorMap<G> = BTreeMap::new();
-    let mut grads_big: BTreeMap<String, Buffer<G>> = BTreeMap::new();
+    let mut tensor_big: BTreeMap<_, Arc<Buffer<G>>> = BTreeMap::new();
+    let mut grads_big: BTreeMap<String, Arc<Buffer<G>>> = BTreeMap::new();
     for (mid, (name, _)) in opt.definition().ir().weights() {
         let tid = *fmap_big.get(mid).unwrap();
         let gid = *map_big.get(mid).unwrap();
         let ty = opt.definition().ir().node(*mid).ty();
         let bullet_compiler::model::Layout::Dense(dtype) = ty.layout() else { unreachable!() };
         let size = ty.shape().size();
-        let grad = Buffer::zeroed(&device, dtype, size).map_err(|e| format!("{e:?}"))?;
+        let grad = Arc::new(Buffer::zeroed(&device, dtype, size).map_err(|e| format!("{e:?}"))?);
         tensor_big.insert(tid, opt.weights().get(name).unwrap().clone());
         tensor_big.insert(gid, grad.clone());
         grads_big.insert(name.clone(), grad);
     }
-    let mut tensor_small: TensorMap<G> = BTreeMap::new();
-    let mut grads_small: BTreeMap<String, Buffer<G>> = BTreeMap::new();
+    let mut tensor_small: BTreeMap<_, Arc<Buffer<G>>> = BTreeMap::new();
+    let mut grads_small: BTreeMap<String, Arc<Buffer<G>>> = BTreeMap::new();
     for (mid, (name, _)) in defn_small.ir().weights() {
         let tid = *fmap_small.get(mid).unwrap();
         let gid = *map_small.get(mid).unwrap();
         let ty = defn_small.ir().node(*mid).ty();
         let bullet_compiler::model::Layout::Dense(dtype) = ty.layout() else { unreachable!() };
         let size = ty.shape().size();
-        let grad = Buffer::zeroed(&device, dtype, size).map_err(|e| format!("{e:?}"))?;
+        let grad = Arc::new(Buffer::zeroed(&device, dtype, size).map_err(|e| format!("{e:?}"))?);
         tensor_small.insert(tid, opt.weights().get(name).unwrap().clone());
         tensor_small.insert(gid, grad.clone());
         grads_small.insert(name.clone(), grad);
     }
     let loss_buf_big = Buffer::from_host(&device, &TValue::F32(vec![0.0])).map_err(|e| format!("{e:?}"))?;
-    tensor_big.insert(*fmap_big.get(&opt.definition().loss().unwrap()).unwrap(), loss_buf_big.clone());
+    tensor_big.insert(*fmap_big.get(&opt.definition().loss().unwrap()).unwrap(), Arc::new(loss_buf_big.clone()));
     let loss_buf_small = Buffer::from_host(&device, &TValue::F32(vec![0.0])).map_err(|e| format!("{e:?}"))?;
-    tensor_small.insert(*fmap_small.get(&defn_small.loss().unwrap()).unwrap(), loss_buf_small.clone());
+    tensor_small.insert(*fmap_small.get(&defn_small.loss().unwrap()).unwrap(), Arc::new(loss_buf_small.clone()));
     let mut input_names_big = Vec::new();
     for (mid, name) in opt.definition().ir().inputs() {
         input_names_big.push((*fmap_big.get(mid).unwrap(), name.clone()));
@@ -1064,13 +1065,13 @@ fn sn4_pcgrad_loop<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
     let tlr = Buffer::from_host(&device, &TValue::F32(vec![0.0])).map_err(|e| format!("{e:?}"))?;
     let first_batch = receiver.recv().map_err(|_| "dataloader ended before first batch".to_string())?;
     let mut batch_on_device = first_batch.to_device(&device).map_err(|e| format!("{e:?}"))?;
-    let mut next_on_device: TensorMap<G> = batch_on_device
+    let mut next_on_device: BTreeMap<_, Arc<Buffer<G>>> = batch_on_device
         .iter()
         .map(|(id, tensor)| {
-            let buf = Buffer::zeroed(&device, tensor.dtype(), tensor.size()).map_err(|e| format!("{e:?}"))?;
+            let buf = Arc::new(Buffer::zeroed(&device, tensor.dtype(), tensor.size()).map_err(|e| format!("{e:?}"))?);
             Ok((id.clone(), buf))
         })
-        .collect::<Result<TensorMap<G>, String>>()?;
+        .collect::<Result<BTreeMap<_, Arc<Buffer<G>>>, String>>()?;
     for (tid, name) in &input_names_big {
         *tensor_big.get_mut(tid).unwrap() = batch_on_device.get(name).unwrap().clone();
     }
