@@ -484,6 +484,7 @@ fn collect_val_tdat(stem: &str, sidecar: Option<&std::path::Path>, nn: &titanium
     Ok(out)
 }
 
+#[derive(Clone)]
 enum Pol3Source {
     Mem { rows: Arc<Vec<PolItem>>, expanded: bool },
     RootQ { pos: Arc<Vec<CompactPos>> },
@@ -497,10 +498,11 @@ enum Pol3Source {
     },
 }
 
+#[derive(Clone)]
 struct Pol3Reader {
     source: Pol3Source,
     seed: u64,
-    epoch: std::cell::Cell<u64>,
+    epoch: std::sync::atomic::AtomicU64,
 }
 
 fn tdat_pass(
@@ -645,7 +647,7 @@ impl bullet_trainer::reader::DataReader<PolItem> for Pol3Reader {
                 const BLOCK: usize = 4096;
                 let n_blocks = (n_pos + BLOCK - 1) / BLOCK;
                 loop {
-                    let ep = self.epoch.get();
+                    let ep = self.epoch.load(std::sync::atomic::Ordering::Relaxed);
                     let mut border: Vec<usize> = (0..n_blocks).collect();
                     shuffle_with(&mut border, splitmix64(self.seed ^ ep.wrapping_mul(0x9E3779B97F4A7C15)));
                     let mut buf: Vec<PolItem> = Vec::with_capacity(8192);
@@ -676,18 +678,18 @@ impl bullet_trainer::reader::DataReader<PolItem> for Pol3Reader {
                     if !buf.is_empty() && f(&buf) {
                         return;
                     }
-                    self.epoch.set(ep + 1);
+                    self.epoch.store(ep + 1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
             Pol3Source::Tdat { stem, sidecar, nn, total_rows, max_rows, chains } => {
                 let eff = (*total_rows).min(*max_rows);
                 loop {
-                    let ep = self.epoch.get();
+                    let ep = self.epoch.load(std::sync::atomic::Ordering::Relaxed);
                     let seed = splitmix64(self.seed ^ ep.wrapping_mul(0x9E3779B97F4A7C15));
                     if tdat_pass(stem, sidecar.as_deref(), nn, chains, eff, seed, skip_count, &mut f) {
                         return;
                     }
-                    self.epoch.set(ep + 1);
+                    self.epoch.store(ep + 1, std::sync::atomic::Ordering::Relaxed);
                 }
             }
         }
@@ -1316,7 +1318,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         let n_all = train_pos.len() + val_pos.len();
         (
-            Pol3Reader { source: Pol3Source::RootQ { pos: Arc::new(train_pos) }, seed: qseed, epoch: std::cell::Cell::new(0) },
+            Pol3Reader { source: Pol3Source::RootQ { pos: Arc::new(train_pos) }, seed: qseed, epoch: std::sync::atomic::AtomicU64::new(0) },
             val_rows,
             n_train,
             n_all,
@@ -1341,7 +1343,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Pol3Reader {
                 source: Pol3Source::Tdat { stem, sidecar, nn: nn.clone(), total_rows, max_rows: max_pos, chains: Arc::new(chains) },
                 seed: qseed,
-                epoch: std::cell::Cell::new(0),
+                epoch: std::sync::atomic::AtomicU64::new(0),
             },
             val_rows,
             n_train,
@@ -1376,7 +1378,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let train_rows = expand_d4(&train_rows);
         let n_train = train_rows.len();
         (
-            Pol3Reader { source: Pol3Source::Mem { rows: Arc::new(train_rows), expanded: true }, seed: qseed, epoch: std::cell::Cell::new(0) },
+            Pol3Reader { source: Pol3Source::Mem { rows: Arc::new(train_rows), expanded: true }, seed: qseed, epoch: std::sync::atomic::AtomicU64::new(0) },
             val_rows,
             n_train,
             n_all,
