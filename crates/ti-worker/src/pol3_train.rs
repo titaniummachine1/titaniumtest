@@ -502,7 +502,7 @@ enum Pol3Source {
 struct Pol3Reader {
     source: Pol3Source,
     seed: u64,
-    epoch: std::sync::atomic::AtomicU64,
+    epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
 }
 
 fn tdat_pass(
@@ -1318,7 +1318,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         }
         let n_all = train_pos.len() + val_pos.len();
         (
-            Pol3Reader { source: Pol3Source::RootQ { pos: Arc::new(train_pos) }, seed: qseed, epoch: std::sync::atomic::AtomicU64::new(0) },
+            Pol3Reader { source: Pol3Source::RootQ { pos: Arc::new(train_pos) }, seed: qseed, epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)) },
             val_rows,
             n_train,
             n_all,
@@ -1343,7 +1343,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             Pol3Reader {
                 source: Pol3Source::Tdat { stem, sidecar, nn: nn.clone(), total_rows, max_rows: max_pos, chains: Arc::new(chains) },
                 seed: qseed,
-                epoch: std::sync::atomic::AtomicU64::new(0),
+                epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             },
             val_rows,
             n_train,
@@ -1378,7 +1378,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let train_rows = expand_d4(&train_rows);
         let n_train = train_rows.len();
         (
-            Pol3Reader { source: Pol3Source::Mem { rows: Arc::new(train_rows), expanded: true }, seed: qseed, epoch: std::sync::atomic::AtomicU64::new(0) },
+            Pol3Reader { source: Pol3Source::Mem { rows: Arc::new(train_rows), expanded: true }, seed: qseed, epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)) },
             val_rows,
             n_train,
             n_all,
