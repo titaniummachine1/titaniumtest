@@ -476,6 +476,239 @@ pub fn run(arch: Tnn5Arch, c: GpuCfg) -> Result<(), String> {
     train_with(opt, c, base, mapper, None, teacher)
 }
 
+/// SN3 13-bucket index (mirror engine sn3_bucket; invalid-blocker aware via Board).
+fn sn4_bucket13(b: &Board) -> i32 {
+    let stones = b.occ[0] | b.occ[1];
+    let playable = !b.blockers & ((1u64 << 49) - 1);
+    let unreached = (playable & !stones) & !titanium::board::box1(titanium::board::box1(stones));
+    let u = usize::from(unreached != 0);
+    let e = b.empty().count_ones() as usize;
+    (match e {
+        38.. => u,
+        30..=37 => 2 + u,
+        23..=29 => 4 + u,
+        17..=22 => 6 + u,
+        13..=16 => 8,
+        10..=12 => 9,
+        7..=9 => 10,
+        4..=6 => 11,
+        _ => 12,
+    }) as i32
+}
+
+/// SN4 joint graph (D2470/D2471): T5B4P BigNet head verbatim + SmallNet head reading
+/// the same LUT sums (sum_me/sum_opp via sparse affine gather, no kernel change v1).
+/// Combined loss in-graph: L_big + lam_item * L_small, lam emitted by the mapper
+/// (ramp by step fraction x per-bucket weights). PCGrad custom loop is phase 2.
+fn build_sn4(
+    w: usize,
+    pair: bool,
+    gk: usize,
+    dw_pair: bool,
+    d4: bool,
+    holdout: Option<usize>,
+    wsum_clip: f32,
+    proof_blend: f32,
+    rw: Option<crate::targets::Rw>,
+    lw: Option<crate::targets::Rw>,
+    teacher: Option<Arc<Nnue>>,
+    teacher_weight: f32,
+    lam_max: f32,
+    total_steps: usize,
+) -> (ModelInputsMapper<Rec>, ModelDefinition) {
+    let nb = T5_BUCKETS;
+    let pdim = POOL_REGIONS * w;
+    let pdim_eff = if dw_pair { 2 * pdim } else { pdim };
+    let inputs = ModelInputs::default()
+        .add_sparse("pats", (BORDER_D4_TOTAL, 1), SQUARES)
+        .add_sparse("pats_opp", (BORDER_D4_TOTAL, 1), SQUARES)
+        .add_sparse("bucket", (nb, 1), 1)
+        .add_sparse("bk13", (crate::sn3_train::SN3_NB, 1), 1)
+        .add_dense("target", (1, 1))
+        .add_dense("wt", (1, 1))
+        .add_sparse("db_us", (DELTA_BINS, 1), 1)
+        .add_sparse("bk_db", (nb * DELTA_BINS, 1), 1)
+        .add_dense("glob", (gk, 1))
+        .add_dense("lam", (1, 1))
+        .add_dense("sctarget", (1, 1))
+        .add_dense("one", (1, 1));
+
+    let mapper = ModelInputsMapper::build(&inputs, move |r: &Rec, step, ((((((((((((pats, pats_opp), bk), bk13), target), wt), db_us), bk_db), glob), lam), sctarget), one)| {
+        let mode = mode_for(d4, holdout, r, step.total_batches());
+        let b = mapper::board_of(r, mode);
+        let mut idx = [0u16; SQUARES];
+        pat3::extract_49_border_d4(b.me(), b.opp(), &mut idx);
+        for (dst, &id) in pats.iter_mut().zip(&idx) {
+            *dst = id as i32;
+        }
+        let mut idxo = [0u16; SQUARES];
+        pat3::extract_49_border_d4(b.opp(), b.me(), &mut idxo);
+        for (dst, &id) in pats_opp.iter_mut().zip(&idxo) {
+            *dst = id as i32;
+        }
+        let empties = b.empty().count_ones() as usize;
+        let bucket = (empties * nb / 50).min(nb - 1);
+        bk[0] = bucket as i32;
+        bk13[0] = sn4_bucket13(&b);
+        let bk13v = bk13[0] as usize;
+        let dt = target_train_rw(r, proof_blend, rw);
+        let ty = if dt.proven < 0 && teacher_weight > 0.0 {
+            teacher.as_ref().map(|tn| tn.forward_with_dis(&b, 0.0).0)
+        } else {
+            None
+        };
+        target[0] = blend_teacher_prob(dt, ty, teacher_weight);
+        wt[0] = row_weight(r, wsum_clip, lw);
+        sctarget[0] = (r.cp.clamp(-3000.0, 3000.0) / 400.0) as f32;
+        one[0] = 1.0;
+        // lambda ramp: 0 until 15% of steps, linear to 1.0 at 30%, then full; per-bucket weights.
+        let frac = if total_steps > 0 { step.total_batches() as f32 / total_steps as f32 } else { 1.0 };
+        let ramp = if frac < 0.15 {
+            0.0
+        } else if frac < 0.30 {
+            (frac - 0.15) / 0.15
+        } else {
+            1.0
+        };
+        let wb = match bk13v {
+            0..=3 => 0.5,
+            4..=9 => 1.25,
+            _ => 0.6,
+        };
+        lam[0] = lam_max * wb * ramp;
+        if pair {
+            let (dus, _, gv) = crate::globals30::global_features30(&b);
+            db_us[0] = dus as i32;
+            bk_db[0] = (bucket * DELTA_BINS + dus) as i32;
+            glob.copy_from_slice(&gv);
+        } else {
+            let (dus, _, gv) = nnfeat::global_features(&b);
+            db_us[0] = dus as i32;
+            bk_db[0] = (bucket * DELTA_BINS + dus) as i32;
+            glob.copy_from_slice(&gv);
+        }
+        // bk sparse input set above from the computed bucket index.
+    });
+
+    let defn = ModelDefinition::build(&inputs, move |b, ((((((((((((pats, pats_opp), bucket), bk13), target), wt), db_us), bk_db), glob), lam), sctarget), one)| {
+        let lutw = b.new_weights("lutw", (w, BORDER_D4_TOTAL), InitSettings::Zeroed);
+        let dw = b.new_weights("dw", (w, D4_RADII), InitSettings::Zeroed);
+        let dwb = b.new_weights("dwb", (w, 1), InitSettings::Zeroed);
+        let dtab = b.new_weights("dtab", (pdim_eff, DELTA_BINS), InitSettings::Zeroed);
+        let a1 = b.new_affine("l1", pdim_eff, nb * T5B_L1);
+        let l1gw = b.new_weights("l1gw", (nb * T5B_L1, gk), InitSettings::Zeroed);
+        let filmg = b.new_weights("filmg", (T5B_L1, nb * DELTA_BINS), InitSettings::Zeroed);
+        let filmb = b.new_weights("filmb", (T5B_L1, nb * DELTA_BINS), InitSettings::Zeroed);
+        let l2_in_w = if pair { 2 * T5B_L1 } else { T5B_L1 };
+        let a2 = b.new_affine("l2", l2_in_w, nb * T5B_L2);
+        let ao = b.new_affine("out", if pair { 2 * (T5B_L1 + T5B_L2) } else { T5B_L1 + T5B_L2 }, nb);
+
+        let pooled = if dw_pair { lutw.t5b_front_pair(dw, dwb, pats) } else { lutw.t5b_front(dw, dwb, pats) };
+        let p_in = (pooled + dtab.matmul(db_us)).crelu();
+        let h1_raw = (a1.forward(p_in) + l1gw.matmul(glob)).select(bucket).crelu();
+        let h1 = h1_raw + h1_raw * filmg.matmul(bk_db) + filmb.matmul(bk_db);
+        let y = if pair {
+            let p1 = h1.crelu().concat(h1.screlu());
+            let h2 = a2.forward(p1).select(bucket).crelu();
+            let p2 = h2.concat(h2.screlu());
+            ao.forward(p1.concat(p2)).select(bucket)
+        } else {
+            let h2 = a2.forward(h1.crelu()).select(bucket).crelu();
+            ao.forward(h1.concat(h2)).select(bucket)
+        };
+        let loss_big = (y.sigmoid().power_error(target, 2.5) * wt).reduce_sum_batch();
+
+        // SmallNet head on shared LUT sums (dual perspective, same lutw matrix).
+        let sum_me = lutw.matmul(pats);
+        let sum_opp = lutw.matmul(pats_opp);
+        let sn_in = sum_me.concat(sum_opp);
+        let sn_hw = b.new_weights("sn_hw", (crate::sn3_train::SN3_H, 2 * w + 1), InitSettings::Normal { mean: 0.0, stdev: 0.1 });
+        let sn_pre = sn_hw.matmul(sn_in.concat(one));
+        let sn_qc = sn_pre.crelu();
+        let sn_pair = sn_qc.concat(sn_qc.screlu());
+        let sn_head = b.new_weights("sn_head", (4 * crate::sn3_train::SN3_NB, 2 * crate::sn3_train::SN3_H + 1), InitSettings::Normal { mean: 0.0, stdev: 0.05 });
+        let sn_skip = b.new_weights("sn_skip", (4 * crate::sn3_train::SN3_NB, gk), InitSettings::Zeroed);
+        let y52 = sn_head.matmul(sn_pair.concat(one)) + sn_skip.matmul(glob);
+        let ys = y52.select(bk13);
+        let mu_s = ys.slice_rows(0, 1);
+        let dhi_s = ys.slice_rows(1, 2);
+        let dlo_s = ys.slice_rows(2, 3);
+        let dis_s = ys.slice_rows(3, 4);
+        let mu_sg = mu_s.detach();
+        let e_hi = (sctarget - mu_sg).relu() - dhi_s.relu();
+        let l_hi = e_hi.relu() * 0.98 + (e_hi * -1.0).relu() * 0.02;
+        let e_lo = (mu_sg - sctarget).relu() - dlo_s.relu();
+        let l_lo = e_lo.relu() * 0.98 + (e_lo * -1.0).relu() * 0.02;
+        let l_mu = (mu_s - sctarget).abs();
+        let l_dis = (dis_s - (sctarget - mu_sg).abs()).abs();
+        let small_per_item = l_mu + l_hi + l_lo + l_dis;
+        let loss_small = ((small_per_item * lam) * wt).reduce_sum_batch();
+        let loss = loss_big + loss_small;
+        (Some(loss), vec![("output".to_string(), y), ("smallout".to_string(), ys)])
+    });
+
+    (mapper, defn)
+}
+
+pub fn run_sn4(c: GpuCfg, lam_max: f32) -> Result<(), String> {
+    let device: Arc<Device<_>> = DefaultDevice::new(0).map_err(|e| format!("{e:?}"))?;
+    let base = if c.init != "bundled" {
+        let b = std::fs::read(&c.init).map_err(|e| format!("{}: {e}", c.init))?;
+        let net = Tnn5Net::from_bytes(&b)?;
+        if net.arch != Tnn5Arch::T5B4P {
+            return Err(format!("--init {} is {:?}, expected T5B4P for SN4", c.init, net.arch));
+        }
+        net
+    } else {
+        println!("[sn4] from-scratch init: arch T5B4P seed {}", c.seed);
+        Tnn5Net::new(Tnn5Arch::T5B4P, c.seed)
+    };
+    let teacher: Option<Arc<Nnue>> = match c.teacher.as_deref() {
+        Some(path) => {
+            let mut nn = Nnue::load(path).map_err(|e| format!("--teacher {path}: {e}"))?;
+            nn.drop_f32_reference();
+            println!("[distill] teacher {path} (fp={:016x}) weight {:.3}", nn.fingerprint, c.teacher_weight);
+            Some(Arc::new(nn))
+        }
+        None => None,
+    };
+    let total_steps = c.steps.max(1);
+    let (mapper, defn) = build_sn4(T5B32_WIDTH, true, crate::globals30::GLOBAL_K3, true, c.holdout.is_some() && c.d4, c.holdout, c.wsum_clip, c.proof_blend, c.result_weight, c.loss_weight, teacher.clone(), c.teacher_weight, lam_max, total_steps);
+    let mut weights = ModelWeights::new(&defn, c.seed);
+    load_into(&mut weights, &base);
+    if let Some((muon_lr, mom)) = c.muon {
+        let (nb, l1, din) = (base.buckets, base.l1, base.l1_in());
+        let l2_in = if base.pair { 2 * l1 } else { l1 };
+        let shapes = vec![
+            crate::gpumuon::MuonShape { name: "l1w".into(), size: nb * l1 * din, rows: l1, cols: din, buckets: nb },
+            crate::gpumuon::MuonShape { name: "l2w".into(), size: nb * base.l2 * l2_in, rows: base.l2, cols: l2_in, buckets: nb },
+            crate::gpumuon::MuonShape { name: "sn_hw".into(), size: crate::sn3_train::SN3_H * (2 * T5B32_WIDTH + 1), rows: crate::sn3_train::SN3_H, cols: 2 * T5B32_WIDTH + 1, buckets: 1 },
+            crate::gpumuon::MuonShape { name: "sn_head".into(), size: 4 * crate::sn3_train::SN3_NB * (2 * crate::sn3_train::SN3_H + 1), rows: 4, cols: 2 * crate::sn3_train::SN3_H + 1, buckets: crate::sn3_train::SN3_NB },
+        ];
+        for s in &shapes {
+            let same: Vec<String> = weights.iter().filter(|(_, v)| v.values.size() == s.size).map(|(id, _)| id.clone()).collect();
+            if same != vec![s.name.clone()] {
+                return Err(format!("--opt muon: tensor size {} of {} not unique ({same:?})", s.size, s.name));
+            }
+        }
+        let reg = crate::gpusf::SfReg::<_>::default();
+        let sf = crate::gpusf::SfParams { reg: reg.clone(), ..Default::default() };
+        println!("[opt] SN4 MUON + SF-ADAMW: muon_lr {muon_lr} mom {mom} blocks={} | sf_lr {} warmup {} lam_max {lam_max}", shapes.len(), c.lr, c.warmup);
+        let p = crate::gpumuon::MuonSfParams { sf, shapes, muon_lr, lr0: c.lr, mom };
+        let opt = Optimiser::<_, crate::gpumuon::MuonSfAdamW<_>>::new(defn, weights, device, p).map_err(|e| format!("{e:?}"))?;
+        return train_with(opt, c, base, mapper, Some(reg), teacher);
+    }
+    if c.sf {
+        let reg = crate::gpusf::SfReg::<_>::default();
+        let p = crate::gpusf::SfParams { reg: reg.clone(), ..Default::default() };
+        let opt = Optimiser::<_, crate::gpusf::SfAdamW<_>>::new(defn, weights, device, p).map_err(|e| format!("{e:?}"))?;
+        return train_with(opt, c, base, mapper, Some(reg), teacher);
+    }
+    let params = RangerParams { decay: 0.0, beta1: 0.9, beta2: 0.999, min_weight: -1.98, max_weight: 1.98, alpha: 0.5, k: 6 };
+    let opt = Optimiser::<_, Ranger<_>>::new(defn, weights, device, params).map_err(|e| format!("{e:?}"))?;
+    train_with(opt, c, base, mapper, None, teacher)
+}
+
 fn rewrite_val_rows(rows: &mut [Rec], threads: usize, rw: Option<crate::targets::Rw>, teacher: Option<&Nnue>, teacher_weight: f32) {
     if rw.is_none() && (teacher.is_none() || teacher_weight <= 0.0) {
         return;
