@@ -33,6 +33,8 @@ mod pol2_train;
 #[cfg(feature = "gpu")]
 mod pol3_train;
 #[cfg(feature = "gpu")]
+mod tuple_train;
+#[cfg(feature = "gpu")]
 mod kata_build;
 mod rootq;
 #[cfg(feature = "gpu")]
@@ -805,6 +807,16 @@ fn run_train_subcmd(args: &[String]) -> ExitCode {
                 Ok(()) => std::process::ExitCode::SUCCESS,
                 Err(e) => {
                     eprintln!("policy2: {e}");
+                    std::process::ExitCode::FAILURE
+                }
+            };
+        }
+        #[cfg(feature = "gpu")]
+        Some("tuple32") => {
+            return match tuple_train::run(&args[1..]) {
+                Ok(()) => std::process::ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("tuple32: {e}");
                     std::process::ExitCode::FAILURE
                 }
             };
