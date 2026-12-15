@@ -515,6 +515,7 @@ fn build_sn4(
     teacher_weight: f32,
     lam_max: f32,
     total_steps: usize,
+    loss_mode: u8, // 0=combined, 1=big only, 2=small only (PCGrad two-backward, D2479)
 ) -> (ModelInputsMapper<Rec>, ModelDefinition) {
     let nb = T5_BUCKETS;
     let pdim = POOL_REGIONS * w;
@@ -643,14 +644,21 @@ fn build_sn4(
         let l_dis = (dis_s - (sctarget - mu_sg).abs()).abs();
         let small_per_item = l_mu + l_hi + l_lo + l_dis;
         let loss_small = ((small_per_item * lam) * wt).reduce_sum_batch();
-        let loss = loss_big + loss_small;
+        let loss = match loss_mode {
+            1 => loss_big,
+            2 => loss_small,
+            _ => loss_big + loss_small,
+        };
         (Some(loss), vec![("output".to_string(), y), ("smallout".to_string(), ys)])
     });
 
     (mapper, defn)
 }
 
-pub fn run_sn4(c: GpuCfg, lam_max: f32) -> Result<(), String> {
+pub fn run_sn4(c: GpuCfg, lam_max: f32, pcgrad: bool, mask16: bool) -> Result<(), String> {
+    if pcgrad {
+        return run_sn4_pcgrad(c, lam_max, mask16);
+    }
     let device: Arc<Device<_>> = DefaultDevice::new(0).map_err(|e| format!("{e:?}"))?;
     let base = if c.init != "bundled" {
         let b = std::fs::read(&c.init).map_err(|e| format!("{}: {e}", c.init))?;
@@ -672,8 +680,13 @@ pub fn run_sn4(c: GpuCfg, lam_max: f32) -> Result<(), String> {
         }
         None => None,
     };
-    let total_steps = c.steps.max(1);
-    let (mapper, defn) = build_sn4(T5B32_WIDTH, true, crate::globals30::GLOBAL_K3, true, c.holdout.is_some() && c.d4, c.holdout, c.wsum_clip, c.proof_blend, c.result_weight, c.loss_weight, teacher.clone(), c.teacher_weight, lam_max, total_steps);
+    let total_steps = if c.steps > (1 << 30) {
+        // epoch-rule mode: c.steps is a sentinel; estimate ~20 epochs of batches for the lambda ramp.
+        (crate::trainer::Tdat::open(&c.data).map(|t| t.rows).unwrap_or(1_000_000) * 55 * 8 / c.bs.max(1)) * 20
+    } else {
+        c.steps.max(1)
+    };
+    let (mapper, defn) = build_sn4(T5B32_WIDTH, true, crate::globals30::GLOBAL_K3, true, c.holdout.is_some() && c.d4, c.holdout, c.wsum_clip, c.proof_blend, c.result_weight, c.loss_weight, teacher.clone(), c.teacher_weight, lam_max, total_steps, 0);
     let mut weights = ModelWeights::new(&defn, c.seed);
     load_into(&mut weights, &base);
     if let Some((muon_lr, mom)) = c.muon {
@@ -782,6 +795,455 @@ mod sn4_tests {
         let norm2: f32 = gb0.iter().map(|b| b * b).sum();
         assert!((dot_all - norm2).abs() < 1e-3, "merged dot {dot_all} must equal norm2 {norm2}");
     }
+}
+
+/// Gate-0 SmallNet metrics (Gemini Q1): mean bound width (cp), lo/hi violation %
+/// on val rows, CPU forward from averaged weights (col-major weight layout like sn3 export).
+fn sn4_gate0_metrics(avg: &ModelWeights, net: &Tnn5Net, val: &[Rec], cap: usize) -> (f64, f64, f64) {
+    let hw = get(avg, "sn_hw");
+    let head = get(avg, "sn_head");
+    let skip = get(avg, "sn_skip");
+    let w = T5B32_WIDTH;
+    let h = crate::sn3_train::SN3_H;
+    let nb13 = crate::sn3_train::SN3_NB;
+    let (mut wsum, mut vlo, mut vhi, mut n) = (0f64, 0usize, 0usize, 0usize);
+    for r in val.iter().take(cap) {
+        let b = mapper::board_of(r, 0);
+        let mut ids_m = [0u16; SQUARES];
+        pat3::extract_49_border_d4(b.me(), b.opp(), &mut ids_m);
+        let mut ids_o = [0u16; SQUARES];
+        pat3::extract_49_border_d4(b.opp(), b.me(), &mut ids_o);
+        let mut sum = vec![0f32; 2 * w];
+        for &id in &ids_m {
+            for c in 0..w {
+                sum[c] += net.lut[id as usize * w + c];
+            }
+        }
+        for &id in &ids_o {
+            for c in 0..w {
+                sum[w + c] += net.lut[id as usize * w + c];
+            }
+        }
+        let mut pre = vec![0f32; h];
+        for j in 0..(2 * w) {
+            for oo in 0..h {
+                pre[oo] += hw[j * h + oo] * sum[j];
+            }
+        }
+        for oo in 0..h {
+            pre[oo] += hw[(2 * w) * h + oo];
+        }
+        let qc: Vec<f32> = pre.iter().map(|x| x.clamp(0.0, 1.0)).collect();
+        let mut pair: Vec<f32> = qc.iter().cloned().chain(qc.iter().map(|x| x * x)).collect();
+        pair.push(1.0);
+        let (_, _, gv) = crate::globals30::global_features30(&b);
+        let bk = sn4_bucket13(&b) as usize;
+        let mut y = [0f32; 4];
+        for o in 0..4 {
+            let row = bk * 4 + o;
+            let mut v = 0f32;
+            for j in 0..pair.len() {
+                v += head[j * (4 * nb13) + row] * pair[j];
+            }
+            for (g, &gvv) in gv.iter().enumerate() {
+                v += skip[g * (4 * nb13) + row] * gvv;
+            }
+            y[o] = v;
+        }
+        let mu = y[0] * 400.0;
+        let up = mu + y[1].max(0.0) * 400.0;
+        let lo = mu - y[2].max(0.0) * 400.0;
+        let yy = r.cp.clamp(-3000.0, 3000.0);
+        wsum += (up - lo) as f64;
+        if yy < lo {
+            vlo += 1;
+        }
+        if yy > up {
+            vhi += 1;
+        }
+        n += 1;
+    }
+    if n == 0 {
+        return (0.0, 0.0, 0.0);
+    }
+    (wsum / n as f64, 100.0 * vlo as f64 / n as f64, 100.0 * vhi as f64 / n as f64)
+}
+
+/// SN4 PCGrad custom loop (D2479/D2480): two backwards (big/small loss roots over the
+/// shared LUT), asymmetric row-wise projection of LUT grads on CPU (425KB x2 per step,
+/// negligible at ~35 steps/s), merged single optimiser update. Muon+SF only v1.
+pub fn run_sn4_pcgrad(c: GpuCfg, lam_max: f32, mask16: bool) -> Result<(), String> {
+    use bullet_gpu::buffer::{Buffer, SyncOnValue};
+    use bullet_gpu::function::Function;
+    use bullet_trainer::model::TensorMap;
+    use bullet_trainer::run::{HostPool, Step};
+    use std::collections::BTreeMap;
+    use std::sync::mpsc;
+    if c.resume {
+        return Err("sn4 pcgrad resume not implemented v1 (restart from scratch)".into());
+    }
+    let device: Arc<Device<_>> = DefaultDevice::new(0).map_err(|e| format!("{e:?}"))?;
+    let base = if c.init != "bundled" {
+        let b = std::fs::read(&c.init).map_err(|e| format!("{}: {e}", c.init))?;
+        let net = Tnn5Net::from_bytes(&b)?;
+        if net.arch != Tnn5Arch::T5B4P {
+            return Err(format!("--init {} is {:?}, expected T5B4P for SN4", c.init, net.arch));
+        }
+        net
+    } else {
+        Tnn5Net::new(Tnn5Arch::T5B4P, c.seed)
+    };
+    let teacher: Option<Arc<Nnue>> = match c.teacher.as_deref() {
+        Some(path) => {
+            let mut nn = Nnue::load(path).map_err(|e| format!("--teacher {path}: {e}"))?;
+            nn.drop_f32_reference();
+            Some(Arc::new(nn))
+        }
+        None => None,
+    };
+    let total_steps = if c.steps > (1 << 30) {
+        (crate::trainer::Tdat::open(&c.data).map(|t| t.rows).unwrap_or(1_000_000) * 55 * 8 / c.bs.max(1)) * 20
+    } else {
+        c.steps.max(1)
+    };
+    let (mapper, defn_big) = build_sn4(T5B32_WIDTH, true, crate::globals30::GLOBAL_K3, true, c.holdout.is_some() && c.d4, c.holdout, c.wsum_clip, c.proof_blend, c.result_weight, c.loss_weight, teacher.clone(), c.teacher_weight, lam_max, total_steps, 1);
+    let (_m2, defn_small) = build_sn4(T5B32_WIDTH, true, crate::globals30::GLOBAL_K3, true, c.holdout.is_some() && c.d4, c.holdout, c.wsum_clip, c.proof_blend, c.result_weight, c.loss_weight, teacher.clone(), c.teacher_weight, lam_max, total_steps, 2);
+    let mut weights = ModelWeights::new(&defn_big, c.seed);
+    load_into(&mut weights, &base);
+    let reg = crate::gpusf::SfReg::<_>::default();
+    let mut opt = if let Some((muon_lr, mom)) = c.muon {
+        let (nb, l1, din) = (base.buckets, base.l1, base.l1_in());
+        let l2_in = if base.pair { 2 * l1 } else { l1 };
+        let shapes = vec![
+            crate::gpumuon::MuonShape { name: "l1w".into(), size: nb * l1 * din, rows: l1, cols: din, buckets: nb },
+            crate::gpumuon::MuonShape { name: "l2w".into(), size: nb * base.l2 * l2_in, rows: base.l2, cols: l2_in, buckets: nb },
+            crate::gpumuon::MuonShape { name: "sn_hw".into(), size: crate::sn3_train::SN3_H * (2 * T5B32_WIDTH + 1), rows: crate::sn3_train::SN3_H, cols: 2 * T5B32_WIDTH + 1, buckets: 1 },
+            crate::gpumuon::MuonShape { name: "sn_head".into(), size: 4 * crate::sn3_train::SN3_NB * (2 * crate::sn3_train::SN3_H + 1), rows: 4, cols: 2 * crate::sn3_train::SN3_H + 1, buckets: crate::sn3_train::SN3_NB },
+        ];
+        for s in &shapes {
+            let same: Vec<String> = weights.iter().filter(|(_, v)| v.values.size() == s.size).map(|(id, _)| id.clone()).collect();
+            if same != vec![s.name.clone()] {
+                return Err(format!("--opt muon: tensor size {} of {} not unique ({same:?})", s.size, s.name));
+            }
+        }
+        let sf = crate::gpusf::SfParams { reg: reg.clone(), ..Default::default() };
+        let p = crate::gpumuon::MuonSfParams { sf, shapes, muon_lr, lr0: c.lr, mom };
+        Optimiser::<_, crate::gpumuon::MuonSfAdamW<_>>::new(defn_big, weights, device.clone(), p).map_err(|e| format!("{e:?}"))?
+    } else if c.sf {
+        let p = crate::gpusf::SfParams { reg: reg.clone(), ..Default::default() };
+        Optimiser::<_, crate::gpusf::SfAdamW<_>>::new(defn_big, weights, device.clone(), p).map_err(|e| format!("{e:?}"))?
+    } else {
+        return Err("--sn4-pcgrad v1 requires --opt muon (or sfadamw)".into());
+    };
+    // Lower both backwards (distinct grad buffer allocations, shared weight buffers).
+    let frozen: std::collections::BTreeSet<bullet_compiler::model::NodeId> = Default::default();
+    let (fdef_big, map_big, _) = opt.definition().lower_backward(&frozen, c.bs, false, false).map_err(|e| format!("{e:?}"))?;
+    let (fdef_small, map_small, _) = defn_small.lower_backward(&frozen, c.bs, false, false).map_err(|e| format!("{e:?}"))?;
+    let mut bwd_big = Function::new(device.clone(), fdef_big.ir().clone()).map_err(|e| format!("{e:?}"))?;
+    bwd_big.prealloc().map_err(|e| format!("{e:?}"))?;
+    let mut bwd_small = Function::new(device.clone(), fdef_small.ir().clone()).map_err(|e| format!("{e:?}"))?;
+    bwd_small.prealloc().map_err(|e| format!("{e:?}"))?;
+    // Tensor maps per backward (distinct grad buffers, shared weight buffers).
+    let fmap_big = fdef_big.map();
+    let fmap_small = fdef_small.map();
+    let mut tensor_big: TensorMap<DefaultDevice> = BTreeMap::new();
+    let mut grads_big: BTreeMap<String, Buffer<DefaultDevice>> = BTreeMap::new();
+    for (mid, (name, _)) in opt.definition().ir().weights() {
+        let tid = *fmap_big.get(mid).unwrap();
+        let gid = *map_big.get(mid).unwrap();
+        let ty = opt.definition().ir().node(*mid).ty();
+        let bullet_compiler::model::Layout::Dense(dtype) = ty.layout() else { unreachable!() };
+        let size = ty.shape().size();
+        let grad = Buffer::zeroed(&device, dtype, size).map_err(|e| format!("{e:?}"))?;
+        tensor_big.insert(tid, opt.weights().get(name).unwrap().clone());
+        tensor_big.insert(gid, grad.clone());
+        grads_big.insert(name.clone(), grad);
+    }
+    let mut tensor_small: TensorMap<DefaultDevice> = BTreeMap::new();
+    let mut grads_small: BTreeMap<String, Buffer<DefaultDevice>> = BTreeMap::new();
+    for (mid, (name, _)) in defn_small.ir().weights() {
+        let tid = *fmap_small.get(mid).unwrap();
+        let gid = *map_small.get(mid).unwrap();
+        let ty = defn_small.ir().node(*mid).ty();
+        let bullet_compiler::model::Layout::Dense(dtype) = ty.layout() else { unreachable!() };
+        let size = ty.shape().size();
+        let grad = Buffer::zeroed(&device, dtype, size).map_err(|e| format!("{e:?}"))?;
+        tensor_small.insert(tid, opt.weights().get(name).unwrap().clone());
+        tensor_small.insert(gid, grad.clone());
+        grads_small.insert(name.clone(), grad);
+    }
+    let loss_buf_big = Buffer::from_host(&device, &TValue::F32(vec![0.0])).map_err(|e| format!("{e:?}"))?;
+    tensor_big.insert(*fmap_big.get(&opt.definition().loss().unwrap()).unwrap(), loss_buf_big.clone());
+    let loss_buf_small = Buffer::from_host(&device, &TValue::F32(vec![0.0])).map_err(|e| format!("{e:?}"))?;
+    tensor_small.insert(*fmap_small.get(&defn_small.loss().unwrap()).unwrap(), loss_buf_small.clone());
+    let mut input_names_big = Vec::new();
+    for (mid, name) in opt.definition().ir().inputs() {
+        input_names_big.push((*fmap_big.get(mid).unwrap(), name.clone()));
+    }
+    let mut input_names_small = Vec::new();
+    for (mid, name) in defn_small.ir().inputs() {
+        input_names_small.push((*fmap_small.get(mid).unwrap(), name.clone()));
+    }
+    // Merged gradient map: big grads, sn_* entries replaced by small-path grads;
+    // lutw entry points at grads_big's buffer (projected in-place each step).
+    let mut merged: TensorMap<DefaultDevice> = grads_big.clone();
+    for (k, v) in &grads_small {
+        if k.starts_with("sn_") {
+            merged.insert(k.clone(), v.clone());
+        }
+    }
+    let lutw_big_buf = grads_big.get("lutw").unwrap().clone();
+    let lutw_small_buf = grads_small.get("lutw").unwrap().clone();
+    // Schedule / val setup (mirrors train_with).
+    std::fs::create_dir_all(&c.out).map_err(|e| e.to_string())?;
+    let mut valf = Tdat::open(&c.val)?;
+    let mut val = trainer::load_val(&mut valf, c.val_rows)?;
+    rewrite_val_rows(&mut val, c.threads, c.result_weight, teacher.as_deref(), c.teacher_weight);
+    let sb = c.eval_every.max(1);
+    let total_sb = (c.steps + sb - 1) / sb;
+    let steps = TrainingSteps { batch_size: c.bs, batches_per_superbatch: sb, start_superbatch: 1, end_superbatch: total_sb };
+    let (lr0, lr_min, warmup, total) = (c.lr, c.lr_min, c.warmup, total_sb * sb);
+    let lr_scale = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1.0f32.to_bits()));
+    let ram = if c.ram { Some(Arc::new(Tdat::open_ram(&c.data)?)) } else { None };
+    let reader = if c.d4_all {
+        TdatReader::new(c.data.clone(), c.seed, ram, true)
+    } else if c.d4 && c.holdout.is_none() {
+        TdatReader::new_perm(c.data.clone(), c.seed, ram)
+    } else {
+        TdatReader::new(c.data.clone(), c.seed, ram, false)
+    };
+    let mut loader = ReadMapLoader::new(reader, mapper, c.threads.min(255) as u8);
+    let epoch_rule = c.epoch_rule;
+    let d4_mult = if c.d4_all { mapper::MODES } else { 1 };
+    let epoch_batches = if epoch_rule { (Tdat::open(&c.data)?.rows * d4_mult).div_ceil(c.bs).max(1) } else { 0 };
+    let mut probe = {
+        let mut t = Tdat::open(&c.data)?;
+        trainer::load_val(&mut t, c.val_rows.min(16384))?
+    };
+    rewrite_val_rows(&mut probe, c.threads, c.result_weight, teacher.as_deref(), c.teacher_weight);
+    let init_mse = tnn5_train::evaluate(&base, &val, c.threads).mse;
+    println!("[sn4-pcgrad] lam_max={lam_max} mask16={mask16} bs={} sb={} total_sb={} init_mse={init_mse:.6}", c.bs, sb, total_sb);
+    // Dataloader thread (bullet run.rs pattern).
+    let (sender, receiver) = mpsc::sync_channel(32);
+    let pool = HostPool::new(device.clone());
+    let bs = c.bs;
+    let dataloader = std::thread::spawn(move || {
+        let mut step = Step::from(steps);
+        loader.map_batches(&pool, step, bs, |batch| {
+            if sender.send(batch).is_err() {
+                return true;
+            }
+            step.step();
+            step.finished()
+        })
+    });
+    let copy_stream = device.new_stream().map_err(|e| format!("{e:?}"))?;
+    let compute_stream = device.new_stream().map_err(|e| format!("{e:?}"))?;
+    let tgf = Buffer::from_host(&device, &TValue::F32(vec![1.0 / c.bs as f32])).map_err(|e| format!("{e:?}"))?;
+    let tlr = Buffer::from_host(&device, &TValue::F32(vec![0.0])).map_err(|e| format!("{e:?}"))?;
+    let first_batch = receiver.recv().map_err(|_| "dataloader ended before first batch".to_string())?;
+    let mut batch_on_device = first_batch.to_device(&device).map_err(|e| format!("{e:?}"))?;
+    let mut next_on_device: TensorMap<DefaultDevice> = batch_on_device
+        .iter()
+        .map(|(id, tensor)| {
+            let buf = Buffer::zeroed(&device, tensor.dtype(), tensor.size()).map_err(|e| format!("{e:?}"))?;
+            Ok((id.clone(), buf))
+        })
+        .collect::<Result<TensorMap<DefaultDevice>, String>>()?;
+    for (tid, name) in &input_names_big {
+        *tensor_big.get_mut(tid).unwrap() = batch_on_device.get(name).unwrap().clone();
+    }
+    for (tid, name) in &input_names_small {
+        *tensor_small.get_mut(tid).unwrap() = batch_on_device.get(name).unwrap().clone();
+    }
+    let read_loss = |buf: &Buffer<DefaultDevice>| -> Result<f32, String> {
+        let t = buf.to_host_async(&copy_stream).map(SyncOnValue::value).map_err(|e| format!("{e:?}"))?.map_err(|e| format!("{e:?}"))?;
+        match t {
+            TValue::F32(v) => Ok(v[0]),
+            _ => Err("loss not f32".into()),
+        }
+    };
+    // Val/callback state (mirrors train_with).
+    let mut best = f64::MAX;
+    let mut since_best = 0usize;
+    let mut batches_flat = 0usize;
+    let mut flat_epochs_done = 0usize;
+    let mut drops = 0usize;
+    let mut last: Option<String> = None;
+    let mut ema_net: Option<Tnn5Net> = None;
+    let mut step = Step::from(steps);
+    let mut batch_queued = true;
+    let mut running_loss = 0f32;
+    let mut stop_after_sb = false;
+    while batch_queued {
+        if step.finished() {
+            break;
+        }
+        let lrate = lr_at(step.total_batches(), total, lr0, lr_min, warmup) * f32::from_bits(lr_scale.load(std::sync::atomic::Ordering::Relaxed));
+        let lrdrop = tlr.copy_from_host_async(&copy_stream, &TValue::F32(vec![lrate])).map_err(|e| format!("{e:?}"))?;
+        let _ = lrdrop.value().map_err(|e| format!("{e:?}"))?;
+        let exec_big = bwd_big.execute(compute_stream.clone(), &tensor_big).map_err(|e| format!("{e:?}"))?;
+        let exec_small = bwd_small.execute(compute_stream.clone(), &tensor_small).map_err(|e| format!("{e:?}"))?;
+        let _ = exec_big.value().map_err(|e| format!("{e:?}"))?;
+        let _ = exec_small.value().map_err(|e| format!("{e:?}"))?;
+        // Project LUT grads on CPU (425KB x2; negligible at ~35 steps/s), write merged back.
+        {
+            let t1 = lutw_big_buf.to_host_async(&copy_stream).map(SyncOnValue::value).map_err(|e| format!("{e:?}"))?.map_err(|e| format!("{e:?}"))?;
+            let t2 = lutw_small_buf.to_host_async(&copy_stream).map(SyncOnValue::value).map_err(|e| format!("{e:?}"))?.map_err(|e| format!("{e:?}"))?;
+            let (TValue::F32(mut gbv), TValue::F32(gsv)) = (t1, t2) else { return Err("lutw grad not f32".into()) };
+            sn4_project_and_merge(&mut gbv, &gsv, BORDER_D4_TOTAL, T5B32_WIDTH, mask16);
+            let back = lutw_big_buf.copy_from_host_async(&copy_stream, &TValue::F32(gbv)).map_err(|e| format!("{e:?}"))?;
+            back.value().map_err(|e| format!("{e:?}"))?;
+        }
+        let upd = opt.update(&compute_stream, tgf.clone(), tlr.clone(), &merged).map_err(|e| format!("{e:?}"))?;
+        upd.sync().map_err(|e| format!("{e:?}"))?;
+        running_loss += (read_loss(&loss_buf_big)? + read_loss(&loss_buf_small)?) / c.bs as f32;
+        match receiver.recv() {
+            Ok(next_host) => {
+                drop(next_host.copy_to_device_async(&copy_stream, &next_on_device).map_err(|e| format!("{e:?}"))?);
+                std::mem::swap(&mut batch_on_device, &mut next_on_device);
+                for (tid, name) in &input_names_big {
+                    *tensor_big.get_mut(tid).unwrap() = batch_on_device.get(name).unwrap().clone();
+                }
+                for (tid, name) in &input_names_small {
+                    *tensor_small.get_mut(tid).unwrap() = batch_on_device.get(name).unwrap().clone();
+                }
+            }
+            Err(_) => {
+                batch_queued = false;
+            }
+        }
+        if step.batch() == step.batches_per_superbatch() - 1 {
+            let sbn = step.total_batches() / sb;
+            let cpu = opt.cpu_weights().expect("sync weights");
+            let avg = crate::gpusf::averaged_weights(&reg, &cpu).expect("sf averaged");
+            let net = extract(&avg, &base);
+            let v = tnn5_train::evaluate(&net, &val, c.threads);
+            let (width, vlo, vhi) = sn4_gate0_metrics(&avg, &net, &val, 20_000);
+            let mut line = format!(
+                "[sn4-pcgrad sb {}] live mse {:.6} proven {:.6} other {:.6} | small width {:.0}cp viol lo {:.2}% hi {:.2}% | loss {:.4}",
+                sbn, v.mse, v.mse_proven, v.mse_other, width, vlo, vhi, running_loss
+            );
+            running_loss = 0.0;
+            drop(cpu);
+            let trs = tnn5_train::evaluate(&net, &probe, c.threads);
+            line += &format!(" | train-proven {:.6} (n={})", trs.mse_proven, trs.n_proven);
+            let (mut pick, mut pick_mse) = (net.clone(), v.mse);
+            let mut pick_avg = avg.clone();
+            if c.ema > 0.0 {
+                match ema_net.as_mut() {
+                    Some(e) => e.blend_from(&net, c.ema),
+                    None => ema_net = Some(net.clone()),
+                }
+                let ev = tnn5_train::evaluate(ema_net.as_ref().unwrap(), &val, c.threads);
+                line += &format!(" | ema {:.6}", ev.mse);
+                if ev.mse <= pick_mse {
+                    pick = ema_net.as_ref().unwrap().clone();
+                    pick_mse = ev.mse;
+                    pick_avg = avg.clone();
+                }
+            }
+            let ckpt_name = format!("ckpt_{}.tnn", step.total_batches());
+            let bytes = pick.to_bytes();
+            let path = format!("{}/{ckpt_name}", c.out);
+            std::fs::write(&path, &bytes).expect("save net");
+            crate::prov::record(&c.out, &ckpt_name, &bytes, pick_mse, &c.val, c.val_rows, sbn);
+            if !c.keep_all {
+                if let Some(prev) = last.replace(path.clone()) {
+                    if std::path::Path::new(&prev).file_name() != Some(std::ffi::OsStr::new("best.tnn")) {
+                        let _ = std::fs::remove_file(prev);
+                    }
+                }
+            }
+            let improved = pick_mse + c.min_delta < best;
+            if pick_mse < best {
+                let gain = if best < f64::MAX { format!(" ({:+.6})", pick_mse - best) } else { String::new() };
+                best = pick_mse;
+                let bp = format!("{}/best.tnn", c.out);
+                std::fs::write(&bp, &bytes).expect("save best");
+                crate::prov::record(&c.out, "best.tnn", &bytes, pick_mse, &c.val, c.val_rows, sbn);
+                // Snapshot SmallNet head weights at the BigNet-best superbatch (len-prefixed vecs).
+                {
+                    let mut buf = Vec::new();
+                    for id in ["sn_hw", "sn_head", "sn_skip"] {
+                        let v = get(&pick_avg, id);
+                        buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
+                        for x in &v {
+                            buf.extend_from_slice(&x.to_le_bytes());
+                        }
+                    }
+                    let _ = std::fs::write(format!("{}/best_sn.bin", c.out), &buf);
+                }
+                println!("{line} | NEW BEST {:.6}{gain} -> {bp}", best);
+            } else {
+                println!("{line} | no beat (best {:.6})", best);
+            }
+            if improved {
+                since_best = 0;
+                batches_flat = 0;
+                flat_epochs_done = 0;
+            } else {
+                since_best += 1;
+                batches_flat += sb;
+            }
+            if c.guard > 0.0 && v.mse > init_mse * c.guard as f64 {
+                eprintln!("ABORT: val mse {:.6} > guard ({}x init {init_mse:.6})", v.mse, c.guard);
+                std::process::exit(2);
+            }
+            let ckpt_dir = format!("{}/bullet_ckpt", c.out);
+            if opt.write_to_checkpoint(&ckpt_dir).is_ok() {
+                let _ = std::fs::write(format!("{}/gpu_state.txt", c.out), format!("{sbn}"));
+                let _ = std::fs::write(format!("{}/eval_state.txt", c.out), format!("{best:.12} {batches_flat} {flat_epochs_done} {since_best} {drops}"));
+            }
+            if epoch_rule && epoch_batches > 0 {
+                let flat_epochs = batches_flat / epoch_batches;
+                if flat_epochs >= 4 {
+                    let msg = format!(
+                        "EARLY STOP (LAWS C15) at superbatch {sbn}: {flat_epochs} epochs ({batches_flat} batches) without val gain >= {:e}; best {best:.6}",
+                        c.min_delta
+                    );
+                    println!("{msg}");
+                    let _ = std::fs::write(format!("{}/EARLY_STOP.txt", c.out), &msg);
+                    stop_after_sb = true;
+                } else if flat_epochs > flat_epochs_done {
+                    flat_epochs_done = flat_epochs;
+                    println!("[epoch rule] {flat_epochs}/4 flat epochs (val {pick_mse:.6}, best {best:.6})");
+                }
+            }
+            if c.plateau > 0 && since_best >= c.plateau {
+                if drops >= c.max_drops {
+                    let msg = format!("EARLY STOP at superbatch {sbn}: best val mse {best:.6}; {drops} lr drops did not help.");
+                    println!("{msg}");
+                    let _ = std::fs::write(format!("{}/EARLY_STOP.txt", c.out), &msg);
+                    stop_after_sb = true;
+                } else {
+                    drops += 1;
+                    since_best = 0;
+                    let s = f32::from_bits(lr_scale.load(std::sync::atomic::Ordering::Relaxed)) * c.lr_factor;
+                    lr_scale.store(s.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                }
+            }
+            if c.plateau == 0 && c.patience > 0 && since_best >= c.patience {
+                let msg = format!("EARLY STOP at superbatch {sbn}: best val mse {best:.6} stalled {since_best} ckpts.");
+                println!("{msg}");
+                let _ = std::fs::write(format!("{}/EARLY_STOP.txt", c.out), &msg);
+                stop_after_sb = true;
+            }
+            if stop_after_sb {
+                break;
+            }
+        }
+        step.step();
+    }
+    drop(receiver);
+    let _ = dataloader.join();
+    if stop_after_sb {
+        return Ok(());
+    }
+    if !step.finished() {
+        return Err("dataloader ended before all scheduled batches completed".into());
+    }
+    Ok(())
 }
 
 fn rewrite_val_rows(rows: &mut [Rec], threads: usize, rw: Option<crate::targets::Rw>, teacher: Option<&Nnue>, teacher_weight: f32) {
