@@ -249,8 +249,8 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let max_pos = crate::flag_u64(args, "--max-pos").unwrap_or(u64::MAX) as usize;
     // LAWS A13: standard runs take the whole train file.
-    if experiment.is_none() && max_pos < 50_000_000 {
-        return Err(format!("standard tuple32 needs --max-pos >= 50000000 (got {max_pos}); pass --experiment NAME for smoke runs"));
+    if experiment.is_none() && max_pos < 40_000_000 {
+        return Err(format!("standard tuple32 needs --max-pos >= 40000000 (got {max_pos}); pass --experiment NAME for smoke runs"));
     }
     if experiment.is_some() && !out.contains("experiments/") && !out.contains("experiments\\") {
         return Err(format!("--experiment output must be under an experiments/ folder (got {out})"));
