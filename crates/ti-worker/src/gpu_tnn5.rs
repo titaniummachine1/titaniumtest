@@ -911,7 +911,7 @@ pub fn run_sn4_pcgrad(c: GpuCfg, lam_max: f32, mask16: bool) -> Result<(), Strin
     let mut weights = ModelWeights::new(&defn_big, c.seed);
     load_into(&mut weights, &base);
     let reg = crate::gpusf::SfReg::<_>::default();
-    let mut opt = if let Some((muon_lr, mom)) = c.muon {
+    if let Some((muon_lr, mom)) = c.muon {
         let (nb, l1, din) = (base.buckets, base.l1, base.l1_in());
         let l2_in = if base.pair { 2 * l1 } else { l1 };
         let shapes = vec![
@@ -928,15 +928,36 @@ pub fn run_sn4_pcgrad(c: GpuCfg, lam_max: f32, mask16: bool) -> Result<(), Strin
         }
         let sf = crate::gpusf::SfParams { reg: reg.clone(), ..Default::default() };
         let p = crate::gpumuon::MuonSfParams { sf, shapes, muon_lr, lr0: c.lr, mom };
-        Optimiser::<_, crate::gpumuon::MuonSfAdamW<_>>::new(defn_big, weights, device.clone(), p).map_err(|e| format!("{e:?}"))?
-    } else if c.sf {
+        let opt = Optimiser::<_, crate::gpumuon::MuonSfAdamW<_>>::new(defn_big, weights, device.clone(), p).map_err(|e| format!("{e:?}"))?;
+        return sn4_pcgrad_loop(opt, c, base, mapper, reg, teacher, defn_small, device, mask16);
+    }
+    if c.sf {
         let p = crate::gpusf::SfParams { reg: reg.clone(), ..Default::default() };
-        Optimiser::<_, crate::gpusf::SfAdamW<_>>::new(defn_big, weights, device.clone(), p).map_err(|e| format!("{e:?}"))?
-    } else {
-        return Err("--sn4-pcgrad v1 requires --opt muon (or sfadamw)".into());
-    };
+        let opt = Optimiser::<_, crate::gpusf::SfAdamW<_>>::new(defn_big, weights, device.clone(), p).map_err(|e| format!("{e:?}"))?;
+        return sn4_pcgrad_loop(opt, c, base, mapper, reg, teacher, defn_small, device, mask16);
+    }
+    Err("--sn4-pcgrad v1 requires --opt muon (or sfadamw)".into())
+}
+
+fn sn4_pcgrad_loop<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
+    mut opt: Optimiser<G, S>,
+    c: GpuCfg,
+    base: Tnn5Net,
+    mapper: ModelInputsMapper<Rec>,
+    reg: crate::gpusf::SfReg<G>,
+    teacher: Option<Arc<Nnue>>,
+    defn_small: ModelDefinition,
+    device: Arc<Device<G>>,
+    mask16: bool,
+) -> Result<(), String> {
+    use bullet_gpu::buffer::{Buffer, SyncOnValue};
+    use bullet_gpu::function::Function;
+    use bullet_trainer::model::TensorMap;
+    use bullet_trainer::run::{HostPool, Step};
+    use std::collections::BTreeMap;
+    use std::sync::mpsc;
     // Lower both backwards (distinct grad buffer allocations, shared weight buffers).
-    let frozen: std::collections::BTreeSet<bullet_compiler::model::NodeId> = Default::default();
+    let frozen = std::collections::BTreeSet::new();
     let (fdef_big, map_big, _) = opt.definition().lower_backward(&frozen, c.bs, false, false).map_err(|e| format!("{e:?}"))?;
     let (fdef_small, map_small, _) = defn_small.lower_backward(&frozen, c.bs, false, false).map_err(|e| format!("{e:?}"))?;
     let mut bwd_big = Function::new(device.clone(), fdef_big.ir().clone()).map_err(|e| format!("{e:?}"))?;
@@ -946,8 +967,8 @@ pub fn run_sn4_pcgrad(c: GpuCfg, lam_max: f32, mask16: bool) -> Result<(), Strin
     // Tensor maps per backward (distinct grad buffers, shared weight buffers).
     let fmap_big = fdef_big.map();
     let fmap_small = fdef_small.map();
-    let mut tensor_big: TensorMap<DefaultDevice> = BTreeMap::new();
-    let mut grads_big: BTreeMap<String, Buffer<DefaultDevice>> = BTreeMap::new();
+    let mut tensor_big: TensorMap<G> = BTreeMap::new();
+    let mut grads_big: BTreeMap<String, Buffer<G>> = BTreeMap::new();
     for (mid, (name, _)) in opt.definition().ir().weights() {
         let tid = *fmap_big.get(mid).unwrap();
         let gid = *map_big.get(mid).unwrap();
@@ -959,8 +980,8 @@ pub fn run_sn4_pcgrad(c: GpuCfg, lam_max: f32, mask16: bool) -> Result<(), Strin
         tensor_big.insert(gid, grad.clone());
         grads_big.insert(name.clone(), grad);
     }
-    let mut tensor_small: TensorMap<DefaultDevice> = BTreeMap::new();
-    let mut grads_small: BTreeMap<String, Buffer<DefaultDevice>> = BTreeMap::new();
+    let mut tensor_small: TensorMap<G> = BTreeMap::new();
+    let mut grads_small: BTreeMap<String, Buffer<G>> = BTreeMap::new();
     for (mid, (name, _)) in defn_small.ir().weights() {
         let tid = *fmap_small.get(mid).unwrap();
         let gid = *map_small.get(mid).unwrap();
@@ -986,7 +1007,7 @@ pub fn run_sn4_pcgrad(c: GpuCfg, lam_max: f32, mask16: bool) -> Result<(), Strin
     }
     // Merged gradient map: big grads, sn_* entries replaced by small-path grads;
     // lutw entry points at grads_big's buffer (projected in-place each step).
-    let mut merged: TensorMap<DefaultDevice> = grads_big.clone();
+    let mut merged: TensorMap<G> = grads_big.clone();
     for (k, v) in &grads_small {
         if k.starts_with("sn_") {
             merged.insert(k.clone(), v.clone());
@@ -1043,20 +1064,20 @@ pub fn run_sn4_pcgrad(c: GpuCfg, lam_max: f32, mask16: bool) -> Result<(), Strin
     let tlr = Buffer::from_host(&device, &TValue::F32(vec![0.0])).map_err(|e| format!("{e:?}"))?;
     let first_batch = receiver.recv().map_err(|_| "dataloader ended before first batch".to_string())?;
     let mut batch_on_device = first_batch.to_device(&device).map_err(|e| format!("{e:?}"))?;
-    let mut next_on_device: TensorMap<DefaultDevice> = batch_on_device
+    let mut next_on_device: TensorMap<G> = batch_on_device
         .iter()
         .map(|(id, tensor)| {
             let buf = Buffer::zeroed(&device, tensor.dtype(), tensor.size()).map_err(|e| format!("{e:?}"))?;
             Ok((id.clone(), buf))
         })
-        .collect::<Result<TensorMap<DefaultDevice>, String>>()?;
+        .collect::<Result<TensorMap<G>, String>>()?;
     for (tid, name) in &input_names_big {
         *tensor_big.get_mut(tid).unwrap() = batch_on_device.get(name).unwrap().clone();
     }
     for (tid, name) in &input_names_small {
         *tensor_small.get_mut(tid).unwrap() = batch_on_device.get(name).unwrap().clone();
     }
-    let read_loss = |buf: &Buffer<DefaultDevice>| -> Result<f32, String> {
+    let read_loss = |buf: &Buffer<G>| -> Result<f32, String> {
         let t = buf.to_host_async(&copy_stream).map(SyncOnValue::value).map_err(|e| format!("{e:?}"))?.map_err(|e| format!("{e:?}"))?;
         match t {
             TValue::F32(v) => Ok(v[0]),
@@ -1129,7 +1150,6 @@ pub fn run_sn4_pcgrad(c: GpuCfg, lam_max: f32, mask16: bool) -> Result<(), Strin
             let trs = tnn5_train::evaluate(&net, &probe, c.threads);
             line += &format!(" | train-proven {:.6} (n={})", trs.mse_proven, trs.n_proven);
             let (mut pick, mut pick_mse) = (net.clone(), v.mse);
-            let mut pick_avg = avg.clone();
             if c.ema > 0.0 {
                 match ema_net.as_mut() {
                     Some(e) => e.blend_from(&net, c.ema),
@@ -1140,7 +1160,6 @@ pub fn run_sn4_pcgrad(c: GpuCfg, lam_max: f32, mask16: bool) -> Result<(), Strin
                 if ev.mse <= pick_mse {
                     pick = ema_net.as_ref().unwrap().clone();
                     pick_mse = ev.mse;
-                    pick_avg = avg.clone();
                 }
             }
             let ckpt_name = format!("ckpt_{}.tnn", step.total_batches());
@@ -1166,7 +1185,7 @@ pub fn run_sn4_pcgrad(c: GpuCfg, lam_max: f32, mask16: bool) -> Result<(), Strin
                 {
                     let mut buf = Vec::new();
                     for id in ["sn_hw", "sn_head", "sn_skip"] {
-                        let v = get(&pick_avg, id);
+                        let v = get(&avg, id);
                         buf.extend_from_slice(&(v.len() as u32).to_le_bytes());
                         for x in &v {
                             buf.extend_from_slice(&x.to_le_bytes());
