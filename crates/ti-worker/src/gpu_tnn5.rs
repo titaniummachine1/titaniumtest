@@ -477,7 +477,7 @@ pub fn run(arch: Tnn5Arch, c: GpuCfg) -> Result<(), String> {
 }
 
 /// SN3 13-bucket index (mirror engine sn3_bucket; invalid-blocker aware via Board).
-fn sn4_bucket13(b: &Board) -> i32 {
+fn sn4_bucket13(b: &titanium::board::Board) -> i32 {
     let stones = b.occ[0] | b.occ[1];
     let playable = !b.blockers & ((1u64 << 49) - 1);
     let unreached = (playable & !stones) & !titanium::board::box1(titanium::board::box1(stones));
