@@ -1102,7 +1102,8 @@ fn sn4_pcgrad_loop<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
             break;
         }
         let lrate = lr_at(step.total_batches(), total, lr0, lr_min, warmup) * f32::from_bits(lr_scale.load(std::sync::atomic::Ordering::Relaxed));
-        let lrdrop = tlr.copy_from_host_async(&copy_stream, &TValue::F32(vec![lrate])).map_err(|e| format!("{e:?}"))?;
+        let lr_val = TValue::F32(vec![lrate]);
+        let lrdrop = tlr.copy_from_host_async(&copy_stream, &lr_val).map_err(|e| format!("{e:?}"))?;
         let _ = lrdrop.value().map_err(|e| format!("{e:?}"))?;
         let exec_big = bwd_big.execute(compute_stream.clone(), &tensor_big).map_err(|e| format!("{e:?}"))?;
         let exec_small = bwd_small.execute(compute_stream.clone(), &tensor_small).map_err(|e| format!("{e:?}"))?;
@@ -1114,7 +1115,8 @@ fn sn4_pcgrad_loop<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
             let t2 = lutw_small_buf.to_host_async(&copy_stream).map(SyncOnValue::value).map_err(|e| format!("{e:?}"))?.map_err(|e| format!("{e:?}"))?;
             let (TValue::F32(mut gbv), TValue::F32(gsv)) = (t1, t2) else { return Err("lutw grad not f32".into()) };
             sn4_project_and_merge(&mut gbv, &gsv, BORDER_D4_TOTAL, T5B32_WIDTH, mask16);
-            let back = lutw_big_buf.copy_from_host_async(&copy_stream, &TValue::F32(gbv)).map_err(|e| format!("{e:?}"))?;
+            let gb_val = TValue::F32(gbv);
+            let back = lutw_big_buf.copy_from_host_async(&copy_stream, &gb_val).map_err(|e| format!("{e:?}"))?;
             back.value().map_err(|e| format!("{e:?}"))?;
         }
         let upd = opt.update(&compute_stream, tgf.clone(), tlr.clone(), &merged).map_err(|e| format!("{e:?}"))?;
