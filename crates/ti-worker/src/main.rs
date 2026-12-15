@@ -7,6 +7,7 @@
 
 mod book;
 mod data;
+mod genbest;
 mod armlabel; // D24/D1827: shared armD greedy-regret labeling (gen + ltc use the same entry point; see armlabel.rs WHY header before touching)
 mod export;
 mod layout;

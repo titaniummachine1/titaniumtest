@@ -445,6 +445,7 @@ pub fn run_data(args: &[String]) -> ExitCode {
         Some("bestmove") => crate::gamedata::run_bestmove(args),
         Some("stitch") => crate::gamedata::run_stitch(args),
         Some("queue-relabel") => crate::gamedata::run_queue_relabel(args),
+        Some("gen-best") => crate::genbest::run(args),
         Some("slice-policy") => crate::slicepol::run_slice_policy(args),
         Some("split-targets") => crate::gamedata::run_split_targets(args),
         Some("compact-d4") => crate::gamedata::run_compact_d4(args),
