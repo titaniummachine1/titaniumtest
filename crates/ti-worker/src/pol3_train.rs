@@ -570,10 +570,16 @@ fn tdat_pass(
                     let ch = &chains[ci - 1];
                     let cs = ch.start as usize;
                     if row > cs && row < cs + (ch.len as usize) {
-                        let mut pb = [0u8; 48];
-                        pf.seek(SeekFrom::Start(((row - 1) as u64) * 48)).expect("seek parent");
-                        pf.read_exact(&mut pb).expect("read parent");
-                        Some(Board::from_occ(u64::from_le_bytes(pb[0..8].try_into().unwrap()), u64::from_le_bytes(pb[8..16].try_into().unwrap()), 0, pb[40]))
+                        if j > 0 {
+                            // Parent row is the previous row in this same block buffer.
+                            let pb = &rowbuf[(j - 1) * 48..j * 48];
+                            Some(Board::from_occ(u64::from_le_bytes(pb[0..8].try_into().unwrap()), u64::from_le_bytes(pb[8..16].try_into().unwrap()), 0, pb[40]))
+                        } else {
+                            let mut pb = [0u8; 48];
+                            pf.seek(SeekFrom::Start(((row - 1) as u64) * 48)).expect("seek parent");
+                            pf.read_exact(&mut pb).expect("read parent");
+                            Some(Board::from_occ(u64::from_le_bytes(pb[0..8].try_into().unwrap()), u64::from_le_bytes(pb[8..16].try_into().unwrap()), 0, pb[40]))
+                        }
                     } else {
                         None
                     }
@@ -709,12 +715,30 @@ fn build_graph(qat_s: Option<f32>, lut: Arc<Vec<f32>>) -> (ModelInputsMapper<Pol
         .add_dense("target", (1, 1))
         .add_dense("wt", (1, 1))
         .add_sparse("bucket", (POL3_NB, 1), 1);
+    let ids_cache: Arc<std::sync::Mutex<std::collections::HashMap<(u64, u64, u64, u8), [u16; 49]>>> =
+        Arc::new(std::sync::Mutex::new(std::collections::HashMap::with_capacity(8192)));
     let mapper = ModelInputsMapper::build(
         &inputs,
         move |r: &PolItem, _step, ((((((((((ed, es), odoh), osoh), cheap), flipoh), distoh), jf), target), wt), bucket)| {
             let b = Board::from_occ(r.occ0, r.occ1, r.blk, r.turn);
+            // Per-position tuple-ID cache (D2471/Gemini Q2): items of one position are
+            // consecutive in reader emission, so BorderD4 extraction runs once per
+            // (position, orientation) instead of once per move (~55x redundant work).
+            let key = (r.occ0, r.occ1, r.blk, r.turn);
             let mut ids = [0u16; 49];
-            titanium::pat3::extract_49_border_d4(b.occ[0], b.occ[1], &mut ids);
+            {
+                let mut c = ids_cache.lock().unwrap();
+                match c.get(&key) {
+                    Some(v) => ids = *v,
+                    None => {
+                        titanium::pat3::extract_49_border_d4(b.occ[0], b.occ[1], &mut ids);
+                        if c.len() >= 65536 {
+                            c.clear();
+                        }
+                        c.insert(key, ids);
+                    }
+                }
+            }
             let row = |sq: usize, dst: &mut [f32]| {
                 let id = ids[sq] as usize;
                 dst.copy_from_slice(&lut[id * D..(id + 1) * D]);
