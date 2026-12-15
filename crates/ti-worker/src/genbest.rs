@@ -225,6 +225,10 @@ fn merge_sidecars<F: Fn(&str) -> Option<String>>(f: &F) -> Result<(), String> {
     while written < total_rows {
         let shard = written % count;
         let mut e4 = [0u8; 4];
+        // Parts are indexed by GLOBAL row (entry r lives at byte r*4 in its shard part).
+        if readers[shard].seek(SeekFrom::Start((written as u64) * 4)).is_err() {
+            break;
+        }
         match readers[shard].read_exact(&mut e4) {
             Ok(()) => {
                 out.write_all(&e4).map_err(|e| e.to_string())?;
