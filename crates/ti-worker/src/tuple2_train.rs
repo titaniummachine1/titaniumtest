@@ -322,6 +322,71 @@ fn export_tpol22(s: &Tup2W) -> Vec<u8> {
     out
 }
 
+/// 4-bit packed variant: [scale4 f32][emb nibbles][trunk f32 LE] -> raw deflate
+/// -> 15-bit chars (U+3400..), the squeezed-bot payload form. Roundtrip-decoded
+/// and asserted byte-identical before returning (D991 lesson: never ship an
+/// unverified pack).
+fn pack_tpol22_packed4(s: &Tup2W) -> Result<String, String> {
+    use flate2::write::DeflateEncoder;
+    use flate2::Compression;
+    use std::io::Write as _;
+    let mut mx = 0f32;
+    for &v in &s.emb {
+        mx = mx.max(v.abs());
+    }
+    let s4 = if mx > 0.0 { mx / 7.0 } else { 1.0 };
+    let mut raw: Vec<u8> = Vec::new();
+    raw.extend_from_slice(&s4.to_le_bytes());
+    let mut i = 0;
+    while i < s.emb.len() {
+        let lo = (s.emb[i] / s4).round().clamp(-8.0, 7.0) as i32;
+        let hi = if i + 1 < s.emb.len() { (s.emb[i + 1] / s4).round().clamp(-8.0, 7.0) as i32 } else { 0 };
+        raw.push(((lo & 0xF) | ((hi & 0xF) << 4)) as u8);
+        i += 2;
+    }
+    for v in [&s.w1, &s.b1, &s.w2, &s.b2, &s.wout] {
+        for &x in v.iter() {
+            raw.extend_from_slice(&x.to_le_bytes());
+        }
+    }
+    raw.extend_from_slice(&s.bout.to_le_bytes());
+    let mut enc = DeflateEncoder::new(Vec::new(), Compression::best());
+    enc.write_all(&raw).map_err(|e| e.to_string())?;
+    let comp = enc.finish().map_err(|e| e.to_string())?;
+    let mut chars = String::new();
+    let (mut acc, mut nb) = (0u32, 0u32);
+    for &b in &comp {
+        acc |= (b as u32) << nb;
+        nb += 8;
+        while nb >= 15 {
+            chars.push(char::from_u32(0x3400 + (acc & 0x7FFF)).unwrap());
+            acc >>= 15;
+            nb -= 15;
+        }
+    }
+    if nb > 0 {
+        chars.push(char::from_u32(0x3400 + acc).unwrap());
+    }
+    let (mut acc2, mut nb2) = (0u32, 0u32);
+    let mut dec: Vec<u8> = Vec::new();
+    for ch in chars.chars() {
+        acc2 |= ((ch as u32) - 0x3400) << nb2;
+        nb2 += 15;
+        while nb2 >= 8 {
+            dec.push((acc2 & 0xFF) as u8);
+            acc2 >>= 8;
+            nb2 -= 8;
+        }
+    }
+    use flate2::read::DeflateDecoder;
+    let mut back: Vec<u8> = Vec::new();
+    DeflateDecoder::new(&dec[..]).read_to_end(&mut back).map_err(|e| e.to_string())?;
+    if back != raw {
+        return Err("packed4 roundtrip MISMATCH (refusing to export)".into());
+    }
+    Ok(chars)
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     let f = |n: &str| crate::flag_str(args, n);
     let tdat = f("--tdat").ok_or("--tdat <train.tdat> required")?;
@@ -421,6 +486,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
     std::fs::write(&p, &tpol).map_err(|e| e.to_string())?;
     println!("[tuple22] done val mse {mse:.4} mae {mae:.0}cp sign {sgn:.3}");
     println!("[tuple22] wrote {p} ({} B) sha256 {}", tpol.len(), crate::hash::file_label(&p));
+    let packed = pack_tpol22_packed4(&bestw)?;
+    let pp = format!("{out}/tuple22.packed4.txt");
+    std::fs::write(&pp, &packed).map_err(|e| e.to_string())?;
+    println!("[tuple22] wrote {pp} ({} chars, roundtrip OK)", packed.chars().count());
     let prov = format!("arch TPOL22 acc{ACC_H} l1{L1_H} l2{L2_H} train_rows {take} val_rows {}\nval mse {mse:.5} mae_cp {mae:.1} sign {sgn:.4}\nexperiment {}\n", val_rows.len(), experiment.as_deref().unwrap_or("none"));
     std::fs::write(format!("{p}.prov"), prov).map_err(|e| e.to_string())?;
     Ok(())
