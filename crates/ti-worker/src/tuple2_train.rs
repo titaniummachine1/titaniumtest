@@ -339,7 +339,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let lr0 = crate::flag_f64(args, "--lr").unwrap_or(2e-3) as f32;
     let muon_lr0 = crate::flag_f64(args, "--muon-lr").unwrap_or(2e-3) as f32;
     let seed = crate::flag_u64(args, "--seed").unwrap_or(7);
-    let max_epochs = crate::flag_u64(args, "--max-epochs").unwrap_or(8) as usize;
+    let max_epochs = crate::flag_u64(args, "--max-epochs").unwrap_or(1000) as usize; // LAWS C15: no epoch cap; saturation (flat>=4) stops the run
 
     let total_rows = (std::fs::metadata(&tdat).map_err(|e| e.to_string())?.len() / 48) as usize;
     let take = max_pos.min(total_rows);
