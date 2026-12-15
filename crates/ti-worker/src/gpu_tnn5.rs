@@ -1073,10 +1073,10 @@ fn sn4_pcgrad_loop<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
         })
         .collect::<Result<BTreeMap<_, Arc<Buffer<G>>>, String>>()?;
     for (tid, name) in &input_names_big {
-        *tensor_big.get_mut(tid).unwrap() = batch_on_device.get(name).unwrap().clone();
+        tensor_big.insert(tid, batch_on_device.get(name).unwrap().clone());
     }
     for (tid, name) in &input_names_small {
-        *tensor_small.get_mut(tid).unwrap() = batch_on_device.get(name).unwrap().clone();
+        tensor_small.insert(tid, batch_on_device.get(name).unwrap().clone());
     }
     let read_loss = |buf: &Arc<Buffer<G>>| -> Result<f32, String> {
         let t = buf.to_host_async(&copy_stream).map(SyncOnValue::value).map_err(|e| format!("{e:?}"))?.map_err(|e| format!("{e:?}"))?;
@@ -1127,10 +1127,10 @@ fn sn4_pcgrad_loop<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
                 drop(next_host.copy_to_device_async(&copy_stream, &next_on_device).map_err(|e| format!("{e:?}"))?);
                 std::mem::swap(&mut batch_on_device, &mut next_on_device);
                 for (tid, name) in &input_names_big {
-                    *tensor_big.get_mut(tid).unwrap() = batch_on_device.get(name).unwrap().clone();
+                    tensor_big.insert(tid, batch_on_device.get(name).unwrap().clone());
                 }
                 for (tid, name) in &input_names_small {
-                    *tensor_small.get_mut(tid).unwrap() = batch_on_device.get(name).unwrap().clone();
+                    tensor_small.insert(tid, batch_on_device.get(name).unwrap().clone());
                 }
             }
             Err(_) => {
