@@ -217,9 +217,12 @@ fn merge_sidecars<F: Fn(&str) -> Option<String>>(f: &F) -> Result<(), String> {
         .max()
         .unwrap_or(0);
     let _ = spanned;
+    // Parts are preallocated to full total_rows entries each (stride zeros for
+    // other shards), so the merged row count is one part's entry count.
+    let total_rows = std::fs::metadata(parts[0]).map_err(|e| e.to_string())?.len() as usize / 4;
     let mut out = std::io::BufWriter::new(std::fs::File::create(&out_path).map_err(|e| e.to_string())?);
     let mut written = 0usize;
-    loop {
+    while written < total_rows {
         let shard = written % count;
         let mut e4 = [0u8; 4];
         match readers[shard].read_exact(&mut e4) {
