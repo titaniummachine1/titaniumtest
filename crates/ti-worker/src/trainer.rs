@@ -318,7 +318,7 @@ fn run_train_inner(args: &[String]) -> Result<(), String> {
                 },
             };
             if f("--arch").as_deref() == Some("sn4") {
-                return crate::gpu_tnn5::run_sn4(cfg, crate::flag_f64(args, "--sn4-lambda").unwrap_or(0.15) as f32);
+                return crate::gpu_tnn5::run_sn4(cfg, crate::flag_f64(args, "--sn4-lambda").unwrap_or(0.15) as f32, crate::has_flag(args, "--sn4-pcgrad"), crate::has_flag(args, "--sn4-mask16"));
             }
             if let Some(arch) = f("--arch") {
                 return crate::gpu_tnn5::run(crate::tnn5_train::Tnn5Arch::parse(&arch)?, cfg);

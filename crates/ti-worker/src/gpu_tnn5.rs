@@ -876,7 +876,7 @@ pub fn run_sn4_pcgrad(c: GpuCfg, lam_max: f32, mask16: bool) -> Result<(), Strin
     use bullet_gpu::buffer::{Buffer, SyncOnValue};
     use bullet_gpu::function::Function;
     use bullet_trainer::model::TensorMap;
-    use bullet_trainer::run::{HostPool, Step};
+    use bullet_trainer::run::{DataLoader, HostPool, Step};
     use std::collections::BTreeMap;
     use std::sync::mpsc;
     if c.resume {
@@ -954,7 +954,7 @@ fn sn4_pcgrad_loop<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
     use bullet_gpu::buffer::{Buffer, SyncOnValue};
     use bullet_gpu::function::Function;
     use bullet_trainer::model::TensorMap;
-    use bullet_trainer::run::{HostPool, Step};
+    use bullet_trainer::run::{DataLoader, HostPool, Step};
     use std::collections::BTreeMap;
     use std::sync::mpsc;
     // Lower both backwards (distinct grad buffer allocations, shared weight buffers).
@@ -976,7 +976,7 @@ fn sn4_pcgrad_loop<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
         let ty = opt.definition().ir().node(*mid).ty();
         let bullet_compiler::model::Layout::Dense(dtype) = ty.layout() else { unreachable!() };
         let size = ty.shape().size();
-        let grad = Arc::new(Buffer::zeroed(&device, dtype, size).map_err(|e| format!("{e:?}"))?);
+        let grad = Buffer::zeroed(&device, dtype, size).map_err(|e| format!("{e:?}"))?;
         tensor_big.insert(tid, opt.weights().get(name).unwrap().clone());
         tensor_big.insert(gid, grad.clone());
         grads_big.insert(name.clone(), grad);
@@ -989,15 +989,15 @@ fn sn4_pcgrad_loop<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
         let ty = defn_small.ir().node(*mid).ty();
         let bullet_compiler::model::Layout::Dense(dtype) = ty.layout() else { unreachable!() };
         let size = ty.shape().size();
-        let grad = Arc::new(Buffer::zeroed(&device, dtype, size).map_err(|e| format!("{e:?}"))?);
+        let grad = Buffer::zeroed(&device, dtype, size).map_err(|e| format!("{e:?}"))?;
         tensor_small.insert(tid, opt.weights().get(name).unwrap().clone());
         tensor_small.insert(gid, grad.clone());
         grads_small.insert(name.clone(), grad);
     }
     let loss_buf_big = Buffer::from_host(&device, &TValue::F32(vec![0.0])).map_err(|e| format!("{e:?}"))?;
-    tensor_big.insert(*fmap_big.get(&opt.definition().loss().unwrap()).unwrap(), Arc::new(loss_buf_big.clone()));
+    tensor_big.insert(*fmap_big.get(&opt.definition().loss().unwrap()).unwrap(), loss_buf_big.clone());
     let loss_buf_small = Buffer::from_host(&device, &TValue::F32(vec![0.0])).map_err(|e| format!("{e:?}"))?;
-    tensor_small.insert(*fmap_small.get(&defn_small.loss().unwrap()).unwrap(), Arc::new(loss_buf_small.clone()));
+    tensor_small.insert(*fmap_small.get(&defn_small.loss().unwrap()).unwrap(), loss_buf_small.clone());
     let mut input_names_big = Vec::new();
     for (mid, name) in opt.definition().ir().inputs() {
         input_names_big.push((*fmap_big.get(mid).unwrap(), name.clone()));
@@ -1068,7 +1068,7 @@ fn sn4_pcgrad_loop<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
     let mut next_on_device: BTreeMap<_, Arc<Buffer<G>>> = batch_on_device
         .iter()
         .map(|(id, tensor)| {
-            let buf = Arc::new(Buffer::zeroed(&device, tensor.dtype(), tensor.size()).map_err(|e| format!("{e:?}"))?);
+            let buf = Buffer::zeroed(&device, tensor.dtype(), tensor.size()).map_err(|e| format!("{e:?}"))?;
             Ok((id.clone(), buf))
         })
         .collect::<Result<BTreeMap<_, Arc<Buffer<G>>>, String>>()?;
@@ -1078,7 +1078,7 @@ fn sn4_pcgrad_loop<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
     for (tid, name) in &input_names_small {
         *tensor_small.get_mut(tid).unwrap() = batch_on_device.get(name).unwrap().clone();
     }
-    let read_loss = |buf: &Buffer<G>| -> Result<f32, String> {
+    let read_loss = |buf: &Arc<Buffer<G>>| -> Result<f32, String> {
         let t = buf.to_host_async(&copy_stream).map(SyncOnValue::value).map_err(|e| format!("{e:?}"))?.map_err(|e| format!("{e:?}"))?;
         match t {
             TValue::F32(v) => Ok(v[0]),
