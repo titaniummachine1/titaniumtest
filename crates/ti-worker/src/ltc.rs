@@ -331,6 +331,32 @@ pub(crate) fn legacy_labeller_blocked(
     explicit_nodes.is_some() && !proof_hunt
 }
 
+pub(crate) fn resolve_targets_rootq_out(
+    use_armd: bool,
+    explicit_out: Option<String>,
+    no_rootq: bool,
+    exp: &Option<String>,
+    out: &str,
+) -> Result<Option<String>, String> {
+    if no_rootq && exp.is_none() {
+        return Err("ltc: --no-rootq disables root-Q sidecar emission on the standard path (LAWS D24b); pass --experiment NAME".into());
+    }
+    if no_rootq && explicit_out.is_some() {
+        return Err("ltc: cannot pass both --no-rootq and --rootq-out".into());
+    }
+    if !use_armd {
+        if explicit_out.is_some() {
+            return Err("ltc: --rootq-out requires canonical armD mode (cannot mix root-Q with legacy fixed-node serve mode)".into());
+        }
+        return Ok(None);
+    }
+    if no_rootq {
+        Ok(None)
+    } else {
+        Ok(Some(explicit_out.unwrap_or_else(|| format!("{out}.rootq.bin"))))
+    }
+}
+
 fn run_targets(args: &[String]) -> Result<(), String> {
     let f = |k: &str| args.iter().position(|a| a == k).and_then(|i| args.get(i + 1)).cloned();
     let n = |k: &str, d: u64| -> u64 { f(k).and_then(|v| v.parse().ok()).unwrap_or(d) };
@@ -338,7 +364,7 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     let out = f("--out").ok_or("ltc --targets needs --out STEM")?;
     let pv_out = f("--pv-out");
     let proof_out = f("--proof-out");
-    let rootq_out_path = f("--rootq-out");
+    let explicit_rootq_out = f("--rootq-out");
     // Phase 0: --tail is optional (None = no held-out guard; previously this needed
     // a dummy empty file). Val-tail protection still applies whenever --tail is given.
     let tail = f("--tail");
@@ -380,12 +406,16 @@ fn run_targets(args: &[String]) -> Result<(), String> {
     if legacy_labeller_blocked(unsafe_fixed, nodes_lim, pv_out.is_some() || proof_out.is_some(), &exp) {
         return Err("ltc: legacy serve-based labeling (--unsafe-fixed-nodes, or --nodes without proof-hunt flags) requires --experiment NAME (standard path always uses armD; D22 proof hunts pass --pv-out/--proof-out)".into());
     }
+    let rootq_out_path = resolve_targets_rootq_out(
+        use_armd,
+        explicit_rootq_out,
+        args.iter().any(|a| a == "--no-rootq"),
+        &exp,
+        &out,
+    )?;
     if use_armd {
         eprintln!("ltc: label policy = armD greedy-regret (D24 default, shared with ti gen); to use the legacy serve path pass --unsafe-fixed-nodes N (or explicit --ms/--nodes/--tier/--pv-out)");
     } else {
-        if rootq_out_path.is_some() {
-            return Err("ltc: --rootq-out requires canonical armD mode (cannot mix root-Q with legacy fixed-node serve mode)".into());
-        }
         eprintln!("ltc: legacy serve-based labeling (explicit opt-out, NOT D24; never mix into armD datasets)");
     }
     let stc_only = match f("--tier").as_deref() {
@@ -768,22 +798,17 @@ fn run_targets(args: &[String]) -> Result<(), String> {
                         }
                         if let Some(rw) = &rootq_writer {
                             let b_abs = Board::from_occ(abs0, abs1, 0, turn);
-                            if crate::armlabel::passes_rootq_stratification(
-                                &b_abs,
-                                crate::armlabel::ROOTQ_DEFAULT_MIN_EMPTIES,
-                                crate::armlabel::ROOTQ_DEFAULT_MIN_MOVES,
-                            ) {
-                                let rq = crate::armlabel::label_root_q(se, nn, &b_abs);
-                                n_armd_nodes.fetch_add(rq.nodes, Relaxed);
-                                if rq.poisoned {
-                                    n_rq_poison.fetch_add(1, Relaxed);
-                                } else {
-                                    let frame = crate::armlabel::rootq_frame_bytes(&b_abs, &b_abs, &rq.moves);
+                            // Harvest rootQ natively from `lab.root_scores` (0 extra nodes searched; no position pruning).
+                            match crate::armlabel::rootq_from_label(&lab, &b_abs, &b_abs) {
+                                Some(frame) => {
                                     if let Err(e) = rw.lock().unwrap().write_all(&frame) {
                                         errs.lock().unwrap().push(format!("rootq write: {e}"));
                                     } else {
                                         n_rq_frames.fetch_add(1, Relaxed);
                                     }
+                                }
+                                None => {
+                                    n_rq_poison.fetch_add(1, Relaxed);
                                 }
                             }
                         }
@@ -989,7 +1014,7 @@ fn run_targets(args: &[String]) -> Result<(), String> {
 
 #[cfg(test)]
 mod gating_tests {
-    use super::legacy_labeller_blocked;
+    use super::{legacy_labeller_blocked, resolve_targets_rootq_out};
     #[test]
     fn unsafe_fixed_always_needs_experiment() {
         assert!(legacy_labeller_blocked(Some(5000), None, false, &None));
@@ -1006,5 +1031,21 @@ mod gating_tests {
         // D22 proof hunts: --nodes + --pv-out/--proof-out keep working.
         assert!(!legacy_labeller_blocked(None, Some(100_000), true, &None));
         assert!(!legacy_labeller_blocked(None, None, false, &None));
+    }
+    #[test]
+    fn targets_rootq_out_enforced_on_standard_path() {
+        assert_eq!(
+            resolve_targets_rootq_out(true, None, false, &None, "stem").unwrap(),
+            Some("stem.rootq.bin".into())
+        );
+        let err = resolve_targets_rootq_out(true, None, true, &None, "stem").unwrap_err();
+        assert!(err.contains("--no-rootq"), "got: {err}");
+        assert_eq!(
+            resolve_targets_rootq_out(true, None, true, &Some("exp".into()), "stem").unwrap(),
+            None
+        );
+        let err_leg = resolve_targets_rootq_out(false, Some("x.rootq.bin".into()), false, &None, "stem").unwrap_err();
+        assert!(err_leg.contains("--rootq-out"), "got: {err_leg}");
+        assert_eq!(resolve_targets_rootq_out(false, None, false, &None, "stem").unwrap(), None);
     }
 }

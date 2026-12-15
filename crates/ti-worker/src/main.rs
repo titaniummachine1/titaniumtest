@@ -441,7 +441,7 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let force = has_flag(args, "--force");
-    for (flag, is_out) in [("--tdat", false), ("--tdat-out", true), ("--out", true), ("--in", false)] {
+    for (flag, is_out) in [("--tdat", false), ("--tdat-out", true), ("--out", true), ("--rootq-out", true), ("--in", false)] {
         if let Some(p) = flag_str(args, flag) {
             let r = if is_out { genguard::check_output("relabel", &exp, &p) } else { genguard::check_inputs("relabel", &exp, [p.as_str()]) };
             if let Err(e) = r {
@@ -489,9 +489,31 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
             return ExitCode::FAILURE;
         };
         let out_file = format!("{tdat_out}.tdat");
+        let no_rootq = has_flag(args, "--no-rootq");
+        let explicit_rq_out = flag_str(args, "--rootq-out");
+        if no_rootq && explicit_rq_out.is_some() {
+            eprintln!("relabel: cannot pass both --no-rootq and --rootq-out");
+            return ExitCode::FAILURE;
+        }
+        let rootq_out_path = if no_rootq {
+            None
+        } else {
+            let p = explicit_rq_out.unwrap_or_else(|| format!("{tdat_out}.rootq.bin"));
+            if let Err(e) = genguard::check_output("relabel", &exp, &p) {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+            Some(p)
+        };
         if !force && Path::new(&out_file).exists() {
             eprintln!("relabel: {out_file} exists; refusing to overwrite (pick a new --tdat-out)");
             return ExitCode::FAILURE;
+        }
+        if let Some(rq_p) = &rootq_out_path {
+            if !force && Path::new(rq_p).exists() {
+                eprintln!("relabel: {rq_p} exists; refusing to overwrite (pick a new --tdat-out / --rootq-out)");
+                return ExitCode::FAILURE;
+            }
         }
         let mut t = match trainer::Tdat::open(&tdat_in) {
             Ok(t) => t,
@@ -509,6 +531,7 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
             }
         }
         let tmp = format!("{tdat_out}.tdat.tmp");
+        let rq_tmp = rootq_out_path.as_ref().map(|p| format!("{p}.tmp"));
         // LAWS A14 (user D1307): after every finished block the output is flushed and `<out>.tdat.progress` records the
         // rows done (atomic); STOP in the output folder or C:/gitProjects/STOP_ALL stops within a few positions (the
         // unfinished block is discarded, everything before it is kept); --resume continues after the last finished block.
@@ -552,22 +575,53 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
             }
         };
         let mut w = std::io::BufWriter::with_capacity(1 << 20, file);
+        let mut rq_w = match &rq_tmp {
+            Some(rp) => {
+                if let Some(parent) = Path::new(rp).parent().filter(|p| !p.as_os_str().is_empty()) {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        eprintln!("relabel: mkdir rootQ dir: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+                let rf = if resume && done > 0 && Path::new(rp).exists() {
+                    fs::OpenOptions::new().append(true).create(true).open(rp)
+                } else {
+                    fs::File::create(rp)
+                };
+                match rf {
+                    Ok(f) => Some(std::io::BufWriter::with_capacity(1 << 20, f)),
+                    Err(e) => {
+                        eprintln!("relabel: create {rp}: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            None => None,
+        };
         let total = t.rows;
         println!(
             "=== TitaniumTest Canonical armD .tdat Relabeler ===\n\
              Input    : {tdat_in}.tdat ({total} rows, {:.1} MB streaming)\n\
-             Output   : {out_file}\n\
+             Output   : {out_file} (+ rootQ={})\n\
              Config   : armD cold-TT 2^{tt_bits} + hot-EvalCache 2^{}, {threads} threads, net={net_spec}",
             (total * data::REC) as f64 / 1_048_576.0,
+            rootq_out_path.as_deref().unwrap_or("disabled"),
             crate::armlabel::LABEL_ECACHE_BITS
         );
         let t0 = Instant::now();
         let mut batch: Vec<data::Rec> = Vec::with_capacity(1 << 16);
         let aborted = std::sync::atomic::AtomicBool::new(false);
         let poison_skipped = AtomicUsize::new(0);
+        let rq_frames_written = AtomicUsize::new(0);
+        let rq_enabled = rq_w.is_some();
         while done < total {
             if let Some(f) = stopctl::requested(Some(&run_dir)) {
                 let _ = w.flush();
+                let _ = w.get_ref().sync_data();
+                if let Some(rw) = rq_w.as_mut() {
+                    let _ = rw.flush();
+                    let _ = rw.get_ref().sync_data();
+                }
                 let _ = stopctl::write_atomic(&progress, done.to_string().as_bytes());
                 println!("relabel: STOPPED by {f} at row {done} of {total}: {tmp} + {progress} kept; the same command + --resume continues");
                 return ExitCode::SUCCESS;
@@ -582,15 +636,21 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
                 .map(|_| std::sync::atomic::AtomicI32::new(i32::MIN))
                 .collect();
             let next_idx = AtomicUsize::new(0);
+            let batch_rq_bytes = std::sync::Mutex::new(Vec::<u8>::new());
+            let batch_rq_count = AtomicUsize::new(0);
             let t_b = Instant::now();
             std::thread::scope(|sc| {
                 for _ in 0..threads {
                     let batch_ref = &batch;
                     let scores_ref = &scores;
                     let next_ref = &next_idx;
+                    let batch_rq_ref = &batch_rq_bytes;
+                    let batch_rq_n_ref = &batch_rq_count;
                     let (aborted, run_dir) = (&aborted, &run_dir);
                     sc.spawn(move || {
                         let mut searcher = crate::armlabel::new_label_searcher(Some(nn), tt_bits);
+                        let mut local_rq = Vec::<u8>::new();
+                        let mut local_rq_n = 0usize;
                         loop {
                             if aborted.load(Ordering::Relaxed) || stopctl::requested(Some(run_dir)).is_some() {
                                 aborted.store(true, Ordering::Relaxed);
@@ -608,7 +668,19 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
                                     crate::armlabel::LabelUse::ProvenMate | crate::armlabel::LabelUse::Keep | crate::armlabel::LabelUse::SkipTooEasy => lab.score,
                                 };
                                 scores_ref[j].store(sc_val, Ordering::Relaxed);
+                                if rq_enabled
+                                    && !matches!(lab.use_, crate::armlabel::LabelUse::DropPoison)
+                                {
+                                    if let Some(frame) = crate::armlabel::rootq_from_label(&lab, &b, &b) {
+                                        local_rq.extend_from_slice(&frame);
+                                        local_rq_n += 1;
+                                    }
+                                }
                             }
+                        }
+                        if !aborted.load(Ordering::Relaxed) && !local_rq.is_empty() {
+                            batch_rq_ref.lock().unwrap().extend_from_slice(&local_rq);
+                            batch_rq_n_ref.fetch_add(local_rq_n, Ordering::Relaxed);
                         }
                     });
                 }
@@ -616,6 +688,11 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
             if aborted.load(Ordering::Relaxed) {
                 // the block is unfinished: discard it, keep everything before it
                 let _ = w.flush();
+                let _ = w.get_ref().sync_data();
+                if let Some(rw) = rq_w.as_mut() {
+                    let _ = rw.flush();
+                    let _ = rw.get_ref().sync_data();
+                }
                 let _ = stopctl::write_atomic(&progress, done.to_string().as_bytes());
                 println!("relabel: STOPPED at row {done} of {total} (unfinished block discarded): {tmp} + {progress} kept; the same command + --resume continues");
                 return ExitCode::SUCCESS;
@@ -633,10 +710,28 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
                     return ExitCode::FAILURE;
                 }
             }
+            if let Some(rw) = rq_w.as_mut() {
+                let bytes = batch_rq_bytes.into_inner().unwrap();
+                if !bytes.is_empty() {
+                    if let Err(e) = rw.write_all(&bytes) {
+                        eprintln!("relabel: rootq write: {e}");
+                        return ExitCode::FAILURE;
+                    }
+                    rq_frames_written.fetch_add(batch_rq_count.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+            }
             done += batch.len();
             if let Err(e) = w.flush() {
                 eprintln!("relabel: flush: {e}");
                 return ExitCode::FAILURE;
+            }
+            let _ = w.get_ref().sync_data();
+            if let Some(rw) = rq_w.as_mut() {
+                if let Err(e) = rw.flush() {
+                    eprintln!("relabel: rootq flush: {e}");
+                    return ExitCode::FAILURE;
+                }
+                let _ = rw.get_ref().sync_data();
             }
             if let Err(e) = stopctl::write_atomic(&progress, done.to_string().as_bytes()) {
                 eprintln!("relabel: {e}");
@@ -644,10 +739,11 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
             }
             let dt = t_b.elapsed().as_secs_f64();
             println!(
-                "[tdat {done:>8}/{total} ({:.1}%)] {} pos in {dt:.1}s ({:.0} pos/s, total {:.1}m)",
+                "[tdat {done:>8}/{total} ({:.1}%)] {} pos in {dt:.1}s ({:.0} pos/s, rootQ={}, total {:.1}m)",
                 done as f64 * 100.0 / total.max(1) as f64,
                 batch.len(),
                 batch.len() as f64 / dt.max(1e-6),
+                rq_frames_written.load(Ordering::Relaxed),
                 t0.elapsed().as_secs_f64() / 60.0
             );
         }
@@ -655,7 +751,25 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
             eprintln!("relabel: flush: {e}");
             return ExitCode::FAILURE;
         }
+        let _ = w.get_ref().sync_data();
         drop(w);
+        if let Some(mut rw) = rq_w {
+            if let Err(e) = rw.flush() {
+                eprintln!("relabel: rootq flush: {e}");
+                return ExitCode::FAILURE;
+            }
+            let _ = rw.get_ref().sync_data();
+            drop(rw);
+            if let (Some(rp), Some(rq_p)) = (&rq_tmp, &rootq_out_path) {
+                if fs::metadata(rq_p).is_ok() {
+                    let _ = fs::remove_file(rq_p);
+                }
+                if let Err(e) = fs::rename(rp, rq_p) {
+                    eprintln!("relabel: rootq rename: {e}");
+                    return ExitCode::FAILURE;
+                }
+            }
+        }
         if fs::metadata(&out_file).is_ok() {
             let _ = fs::remove_file(&out_file);
         }
@@ -663,7 +777,12 @@ fn run_relabel_local(args: &[String]) -> ExitCode {
             eprintln!("relabel: rename: {e}");
             return ExitCode::FAILURE;
         }
-        let desc = format!("relabel({tdat_in},armD,tt_bits={tt_bits},ecache={},net={net_spec},poison_skipped={})", crate::armlabel::LABEL_ECACHE_BITS, poison_skipped.load(Ordering::Relaxed));
+        let desc = format!(
+            "relabel({tdat_in},armD,tt_bits={tt_bits},ecache={},net={net_spec},poison_skipped={},rootq_frames={})",
+            crate::armlabel::LABEL_ECACHE_BITS,
+            poison_skipped.load(Ordering::Relaxed),
+            rq_frames_written.load(Ordering::Relaxed)
+        );
         if let Err(e) = data::write_tdat_manifest(&tdat_out, &desc, total) {
             eprintln!("relabel: manifest: {e}");
             return ExitCode::FAILURE;

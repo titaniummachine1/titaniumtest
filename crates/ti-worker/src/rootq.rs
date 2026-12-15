@@ -50,7 +50,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err("root-q: flat-node/serve flags (--exe/--nodes/--net-args) are forbidden (LAWS D24b); root-q uses in-process armlabel::label_root_q (armD cold-TT + hot-EvalCache)".into());
     }
     if exp.is_none() {
-        crate::genguard::refuse_weakening_flags("root-q", args, &["--network", "--tt-bits"])?;
+        crate::genguard::refuse_weakening_flags(
+            "root-q",
+            args,
+            &["--network", "--tt-bits", "--min-empties", "--min-moves"],
+        )?;
     }
 
     let tdat_stem = f("--rootq-tdat")

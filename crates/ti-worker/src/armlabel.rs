@@ -41,15 +41,16 @@ use titanium::{Board, Move, MoveList};
 pub const LABEL_ECACHE_BITS: usize = 22;
 /// Canonical labeler cold TT size: 2^17 entries (~2.2 MB/thread), wiped before every position (D2299).
 pub const LABEL_TT_BITS: usize = 17;
-/// Default root-Q stratification thresholds (D2382): skip endgames / low-branching positions.
-pub const ROOTQ_DEFAULT_MIN_EMPTIES: usize = 10;
-pub const ROOTQ_DEFAULT_MIN_MOVES: usize = 12;
+/// Zero position pruning on the standard rootQ path: now that rootQ harvest is 0-cost from
+/// `SearchResult.root_scores`, never prune endgames (`< 10` empties) or low-mobility positions.
+pub const ROOTQ_DEFAULT_MIN_EMPTIES: usize = 0;
+pub const ROOTQ_DEFAULT_MIN_MOVES: usize = 1;
 
 /// Provenance tag written into every shard manifest / engine.json produced with this policy.
 pub const POLICY_ID: &str = "armD_greedy";
 
 /// Startup banner. Printed by every command that labels with armD.
-pub const WHY_ARMD: &str = "label policy = armD greedy-regret WDL-calibrated (D1827 + D1979 + D1982 + D1984 + D2391: cold-TT + hot-EvalCache 2^20, K_SEARCH=180.0 fitted armD scale, H_d same-scale |P180(v_d)-P180(E_pv)|, R0_saturated gated tail-0.02 + static side + H_d<=0.05 with mates excluded, mate check first, R1_quiet d_min(e<=23)=4 else 2, R3_horizon rollback, d>=2 floor, flat 40k fuse, cap min(10,e+2); DropPoison on 0-depth static fallbacks; mates -> proof pipeline) [SmallNet child-prune OFF, D2078]";
+pub const WHY_ARMD: &str = "label policy = armD greedy-regret WDL-calibrated (D1827 + D1979 + D1982 + D1984 + D2391: cold-TT + hot-EvalCache 2^22, K_SEARCH=180.0 fitted armD scale, H_d same-scale |P180(v_d)-P180(E_pv)|, R0_saturated gated tail-0.02 + static side + H_d<=0.05 with mates excluded, mate check first, R1_quiet d_min(e<=23)=4 else 2, R3_horizon rollback, d>=2 floor, flat 40k fuse, cap min(10,e+2); DropPoison on 0-depth static fallbacks; mates -> proof pipeline) [SmallNet child-prune OFF, D2078]";
 
 /// Initialize process-wide canonical labeling configuration (`SmallNet` child-prune OFF + pinned `label_knobs`).
 pub fn init_label_process(cmd: &str) -> Result<(), String> {
@@ -205,13 +206,15 @@ fn keep_from(
     best_mv: Option<Move>,
     static_root: i32,
     floor: u32,
+    scores_by_depth: &[Vec<(Move, i32)>],
+    last_root_scores: &[(Move, i32)],
 ) -> ArmDLabel {
     if traj.is_empty() {
-        return ArmDLabel { best: best_mv, score: static_root, nodes: spent, depth: 0, reason: "fuse_no_depth", use_: LabelUse::DropPoison, rolled_from: None };
+        return ArmDLabel { best: best_mv, score: static_root, nodes: spent, depth: 0, reason: "fuse_no_depth", use_: LabelUse::DropPoison, rolled_from: None, root_scores: Vec::new() };
     }
     let mut p = pick.min(traj.len() - 1);
     if traj[p].depth < floor {
-        return ArmDLabel { best: best_mv, score: static_root, nodes: spent, depth: 0, reason: "floor_static", use_: LabelUse::DropPoison, rolled_from: rf };
+        return ArmDLabel { best: best_mv, score: static_root, nodes: spent, depth: 0, reason: "floor_static", use_: LabelUse::DropPoison, rolled_from: rf, root_scores: Vec::new() };
     }
     let mut why = why;
     let mut rf = rf;
@@ -223,12 +226,18 @@ fn keep_from(
                 why = "mate_clamp_rollback";
             }
             None => {
-                return ArmDLabel { best: best_mv, score: static_root, nodes: spent, depth: 0, reason: "mate_clamp_static", use_: LabelUse::DropPoison, rolled_from: rf };
+                return ArmDLabel { best: best_mv, score: static_root, nodes: spent, depth: 0, reason: "mate_clamp_static", use_: LabelUse::DropPoison, rolled_from: rf, root_scores: Vec::new() };
             }
         }
     }
     let t = &traj[p];
-    ArmDLabel { best: t.best.or(best_mv), score: t.score, nodes: spent, depth: t.depth, reason: why, use_: LabelUse::Keep, rolled_from: rf }
+    let raw = scores_by_depth
+        .get(t.depth as usize)
+        .filter(|v| !v.is_empty())
+        .map(|v| v.as_slice())
+        .unwrap_or(last_root_scores);
+    let (root_scores, _) = pack_root_scores(raw);
+    ArmDLabel { best: t.best.or(best_mv), score: t.score, nodes: spent, depth: t.depth, reason: why, use_: LabelUse::Keep, rolled_from: rf, root_scores }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -398,6 +407,31 @@ pub struct ArmDLabel {
     /// discarded post-spike point (depth, score) — i.e. what R3 refused to trust.
     /// Never affects the label; the canary compares it for exactness too.
     pub rolled_from: Option<(u32, i32)>,
+    /// Per-move root scores harvested natively from the final selected `armD` iteration
+    /// (`packed12(m), clamped_cp`), empty only for terminal/poison/pass-only rows.
+    pub root_scores: Vec<(u16, i16)>,
+}
+
+/// Pack raw engine `SearchResult.root_scores` (`(Move, cp)`) into deduplicated
+/// `(packed12, clamped_cp)` pairs + proven move count (`|s| >= 29_000`).
+pub fn pack_root_scores(raw: &[(Move, i32)]) -> (Vec<(u16, i16)>, usize) {
+    let mut seen: HashSet<u16> = HashSet::with_capacity(raw.len());
+    let mut moves: Vec<(u16, i16)> = Vec::with_capacity(raw.len());
+    let mut proven = 0usize;
+    for &(m, s) in raw {
+        if m.is_pass() {
+            continue;
+        }
+        let pk = crate::data::pack12(m.from as i16, m.to, m.is_clone(), false);
+        if !seen.insert(pk) {
+            continue;
+        }
+        if s.abs() >= 29_000 {
+            proven += 1;
+        }
+        moves.push((pk, s.clamp(-30_000, 30_000) as i16));
+    }
+    (moves, proven)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -592,11 +626,11 @@ pub fn label_position_ply(
         let (bx, bo) = b.bz_counts();
         let (me, opp) = if b.turn == 0 { (bx, bo) } else { (bo, bx) };
         return if me > opp {
-            ArmDLabel { best: None, score: 100_000, nodes: 0, depth: 0, reason: "terminal_win", use_: LabelUse::ProvenMate, rolled_from: None }
+            ArmDLabel { best: None, score: 100_000, nodes: 0, depth: 0, reason: "terminal_win", use_: LabelUse::ProvenMate, rolled_from: None, root_scores: Vec::new() }
         } else if me < opp {
-            ArmDLabel { best: None, score: -100_000, nodes: 0, depth: 0, reason: "terminal_loss", use_: LabelUse::ProvenMate, rolled_from: None }
+            ArmDLabel { best: None, score: -100_000, nodes: 0, depth: 0, reason: "terminal_loss", use_: LabelUse::ProvenMate, rolled_from: None, root_scores: Vec::new() }
         } else {
-            ArmDLabel { best: None, score: 0, nodes: 0, depth: 0, reason: "terminal_draw", use_: LabelUse::Keep, rolled_from: None }
+            ArmDLabel { best: None, score: 0, nodes: 0, depth: 0, reason: "terminal_draw", use_: LabelUse::Keep, rolled_from: None, root_scores: Vec::new() }
         };
     }
     let empties: u32 = (b.occ[0] | b.occ[1]).count_ones();
@@ -614,6 +648,8 @@ pub fn label_position_ply(
     let greedy_first = greedy_line.first().copied();
     let mut spent: u64 = 0;
     let mut traj: Vec<TrajPt> = Vec::new();
+    let mut scores_by_depth: Vec<Vec<(Move, i32)>> = vec![Vec::new(); (cap_d as usize) + 2];
+    let mut last_root_scores: Vec<(Move, i32)> = Vec::new();
     let mut best_mv: Option<Move> = None;
     let mut rd2: Option<i32> = None;
     let mut d: u32 = 2;
@@ -630,7 +666,7 @@ pub fn label_position_ply(
                 "oscillation" => "fuse_oscillation_rollback",
                 _ => "fuse_cap",
             };
-            return keep_from(&traj, pick, rf, why, spent, best_mv, static_root, floor);
+            return keep_from(&traj, pick, rf, why, spent, best_mv, static_root, floor, &scores_by_depth, &last_root_scores);
         }
         if d > cap_d {
             break;
@@ -639,6 +675,21 @@ pub fn label_position_ply(
         let r = se.search_bz(&b, &limits);
         spent += r.nodes;
         let aborted = matches!(r.stopped_by, Some(StopReason::Nodes | StopReason::Time));
+        if !r.root_scores.is_empty() {
+            last_root_scores = r.root_scores.clone();
+            if !aborted {
+                let slot = d as usize;
+                if slot < scores_by_depth.len() {
+                    scores_by_depth[slot] = r.root_scores.clone();
+                }
+                if let Some(last_it) = r.iters.last() {
+                    let ld = last_it.depth as usize;
+                    if ld < scores_by_depth.len() && scores_by_depth[ld].is_empty() {
+                        scores_by_depth[ld] = r.root_scores.clone();
+                    }
+                }
+            }
+        }
         if !aborted {
             if let Some(mv) = r.best {
                 best_mv = Some(mv);
@@ -691,7 +742,7 @@ pub fn label_position_ply(
         }
         if aborted {
             if traj.is_empty() {
-                return ArmDLabel { best: None, score: static_root, nodes: spent, depth: 0, reason: "fuse_no_depth", use_: LabelUse::DropPoison, rolled_from: None };
+                return ArmDLabel { best: None, score: static_root, nodes: spent, depth: 0, reason: "fuse_no_depth", use_: LabelUse::DropPoison, rolled_from: None, root_scores: Vec::new() };
             }
             let (pick, rf, cause) = rollback_from(&traj, traj.len() - 1, k_s, floor);
             let why = match cause {
@@ -699,7 +750,7 @@ pub fn label_position_ply(
                 "oscillation" => "fuse_oscillation_rollback",
                 _ => "fuse_cap",
             };
-            return keep_from(&traj, pick, rf, why, spent, best_mv, static_root, floor);
+            return keep_from(&traj, pick, rf, why, spent, best_mv, static_root, floor, &scores_by_depth, &last_root_scores);
         }
         if traj.is_empty() {
             d += 1;
@@ -725,6 +776,7 @@ pub fn label_position_ply(
         // into `floor_static` DropPoison (D2392).
         if !aborted && traj.len() == 1 && traj[0].depth == 1 {
             let a = &traj[0];
+            let (root_scores, _) = pack_root_scores(&last_root_scores);
             if a.score.unsigned_abs() >= PROVEN_CP as u32 {
                 return ArmDLabel {
                     best: a.best.or(best_mv),
@@ -734,6 +786,7 @@ pub fn label_position_ply(
                     reason: "mate_proven_d1",
                     use_: LabelUse::ProvenMate,
                     rolled_from: None,
+                    root_scores,
                 };
             }
             return ArmDLabel {
@@ -744,6 +797,7 @@ pub fn label_position_ply(
                 reason: "exact_d1",
                 use_: LabelUse::Keep,
                 rolled_from: None,
+                root_scores,
             };
         }
         // Proven mate: two consecutive completed depths, same sign, mate-scale.
@@ -757,7 +811,13 @@ pub fn label_position_ply(
                 && bprev.score.unsigned_abs() >= PROVEN_CP as u32
                 && (a.score as i64) * (bprev.score as i64) > 0
             {
-                return ArmDLabel { best: a.best.or(best_mv), score: a.score, nodes: spent, depth: a.depth, reason: "mate_proven", use_: LabelUse::ProvenMate, rolled_from: None };
+                let raw = scores_by_depth
+                    .get(a.depth as usize)
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.as_slice())
+                    .unwrap_or(&last_root_scores);
+                let (root_scores, _) = pack_root_scores(raw);
+                return ArmDLabel { best: a.best.or(best_mv), score: a.score, nodes: spent, depth: a.depth, reason: "mate_proven", use_: LabelUse::ProvenMate, rolled_from: None, root_scores };
             }
         }
         if let Some((act, idx, reason)) = decide(&traj, static_root, rd2, k_s, k_t, d_min) {
@@ -773,12 +833,12 @@ pub fn label_position_ply(
                 } else {
                     "R3_oscillation_rollback"
                 };
-                return keep_from(&traj, pick, rf, why, spent, best_mv, static_root, floor);
+                return keep_from(&traj, pick, rf, why, spent, best_mv, static_root, floor, &scores_by_depth, &last_root_scores);
             }
-            return keep_from(&traj, idx, None, reason, spent, best_mv, static_root, floor);
+            return keep_from(&traj, idx, None, reason, spent, best_mv, static_root, floor, &scores_by_depth, &last_root_scores);
         }
         if d >= cap_d {
-            return keep_from(&traj, traj.len().saturating_sub(1), None, "R4_depthcap", spent, best_mv, static_root, floor);
+            return keep_from(&traj, traj.len().saturating_sub(1), None, "R4_depthcap", spent, best_mv, static_root, floor, &scores_by_depth, &last_root_scores);
         }
         d += 1;
     }
@@ -786,7 +846,7 @@ pub fn label_position_ply(
     // trajectory): roll back to stable if possible, else keep the static eval.
     // Every input position emits a label — nothing is ever dropped here.
     if traj.is_empty() {
-        return ArmDLabel { best: None, score: static_root, nodes: spent, depth: 0, reason: "fuse_no_depth", use_: LabelUse::DropPoison, rolled_from: None };
+        return ArmDLabel { best: None, score: static_root, nodes: spent, depth: 0, reason: "fuse_no_depth", use_: LabelUse::DropPoison, rolled_from: None, root_scores: Vec::new() };
     }
     let (pick, rf, cause) = rollback_from(&traj, traj.len() - 1, k_s, floor);
     let why = match cause {
@@ -794,7 +854,7 @@ pub fn label_position_ply(
         "oscillation" => "fuse_oscillation_rollback",
         _ => "fuse_cap",
     };
-    keep_from(&traj, pick, rf, why, spent, best_mv, static_root, floor)
+    keep_from(&traj, pick, rf, why, spent, best_mv, static_root, floor, &scores_by_depth, &last_root_scores)
 }
 
 /// D2382 root-Q stratification predicate: skip shallow endgames / low-branching positions.
@@ -823,13 +883,19 @@ pub struct RootQResult {
     pub reasons: Vec<&'static str>,
 }
 
+/// Convert a non-poison `ArmDLabel` directly into a serialized `rootQ` frame using the
+/// root scores natively harvested during `label_position`, at zero extra search cost.
+pub fn rootq_from_label(lab: &ArmDLabel, parent: &Board, child: &Board) -> Option<Vec<u8>> {
+    if matches!(lab.use_, LabelUse::DropPoison) || lab.root_scores.is_empty() {
+        return None;
+    }
+    Some(rootq_frame_bytes(parent, child, &lab.root_scores))
+}
+
 /// Score every legal move of `child` from the engine's OWN root search (internal root
 /// evals, user spec D2460): ONE canonical `armD` label search at the position decides
-/// depth/quality/poison (`label_position`), then ONE harvest search at the picked depth
-/// whose per-move root scores (`SearchResult.root_scores`, side-to-move POV cp) become
-/// the frame Qs. Replaces the former per-child full-research loop (~62x cost). Frame
-/// format and Q convention (parent-POV cp, clamped ±30000) are unchanged; scouted moves
-/// carry fail-soft bound scores from the root PVS window, as the engine itself sees them.
+/// depth/quality/poison and harvests `SearchResult.root_scores` natively at zero extra
+/// search cost. Only falls back to a `cap_d` search if `lab.root_scores` is empty.
 /// Returns `poisoned=true` if the root label is `LabelUse::DropPoison` so callers never
 /// write or train on poisoned policy targets (`LAWS D24b`).
 pub fn label_root_q(se: &mut Searcher, nn: &Nnue, child: &Board) -> RootQResult {
@@ -842,29 +908,15 @@ pub fn label_root_q(se: &mut Searcher, nn: &Nnue, child: &Board) -> RootQResult 
     if lab.depth == 0 || child.legal_moves().iter().all(|m| m.is_pass()) {
         return RootQResult { moves: vec![(0xFFF, 0)], nodes: nodes0, proven_moves: 0, poisoned: false, reasons: vec![lab.reason] };
     }
-    // Harvest at the full armD cap depth with the standard fuse budget (one search's
-    // worth of nodes, distributed by the engine across all root moves) — the picked
-    // label depth alone is too shallow for per-move bound quality.
+    if !lab.root_scores.is_empty() {
+        let proven_moves = lab.root_scores.iter().filter(|&&(_, q)| (q as i32).abs() >= 29_000).count();
+        return RootQResult { moves: lab.root_scores, nodes: nodes0, proven_moves, poisoned: false, reasons: vec![lab.reason] };
+    }
     let cap_d = 10u32.min(child.empty().count_ones() + 2).max(2);
     let limits = SearchLimits { time: None, max_nodes: Some(FUSE_NODES), max_depth: cap_d as u8 };
     let r = se.search_bz(child, &limits);
     let nodes = nodes0 + r.nodes;
-    let mut seen: HashSet<u16> = HashSet::new();
-    let mut moves: Vec<(u16, i16)> = Vec::new();
-    let mut proven_moves = 0usize;
-    for &(m, s) in &r.root_scores {
-        if m.is_pass() {
-            continue;
-        }
-        let pk = crate::data::pack12(m.from as i16, m.to, m.is_clone(), false);
-        if !seen.insert(pk) {
-            continue;
-        }
-        if s.abs() >= 29_000 {
-            proven_moves += 1;
-        }
-        moves.push((pk, s.clamp(-30_000, 30_000) as i16));
-    }
+    let (mut moves, proven_moves) = pack_root_scores(&r.root_scores);
     let poisoned = moves.is_empty();
     if moves.is_empty() {
         moves.push((0xFFF, 0));
@@ -1320,28 +1372,31 @@ mod tests {
     #[test]
     fn keep_from_drops_zero_depth_static_fallbacks() {
         // Empty traj -> fuse_no_depth must emit DropPoison, never Keep(static_root).
-        let empty = keep_from(&[], 0, None, "R4_depthcap", 100, None, 123, 2);
+        let empty = keep_from(&[], 0, None, "R4_depthcap", 100, None, 123, 2, &[], &[]);
         assert_eq!(empty.use_, LabelUse::DropPoison);
         assert_eq!(empty.reason, "fuse_no_depth");
         assert_eq!(empty.depth, 0);
+        assert!(empty.root_scores.is_empty());
 
         // Below-floor traj -> floor_static must emit DropPoison.
         let low = vec![tp(1, 50, 7, 10, 10, 50, 200)];
-        let lf = keep_from(&low, 0, None, "fuse_cap", 200, None, 123, 2);
+        let lf = keep_from(&low, 0, None, "fuse_cap", 200, None, 123, 2, &[], &[]);
         assert_eq!(lf.use_, LabelUse::DropPoison);
         assert_eq!(lf.reason, "floor_static");
         assert_eq!(lf.depth, 0);
+        assert!(lf.root_scores.is_empty());
 
         // All mate-scale traj with no non-mate point >= floor -> mate_clamp_static DropPoison.
         let mates = vec![tp(2, PROVEN_CP + 5, 7, 10, 10, 400, 1000)];
-        let mf = keep_from(&mates, 0, None, "fuse_cap", 1000, None, 123, 2);
+        let mf = keep_from(&mates, 0, None, "fuse_cap", 1000, None, 123, 2, &[], &[]);
         assert_eq!(mf.use_, LabelUse::DropPoison);
         assert_eq!(mf.reason, "mate_clamp_static");
         assert_eq!(mf.depth, 0);
+        assert!(mf.root_scores.is_empty());
 
         // Valid d >= floor non-mate point emits Keep.
         let valid = vec![tp(2, 85, 7, 10, 10, 85, 1000)];
-        let kv = keep_from(&valid, 0, None, "fuse_cap", 1000, None, 123, 2);
+        let kv = keep_from(&valid, 0, None, "fuse_cap", 1000, None, 123, 2, &[], &[]);
         assert_eq!(kv.use_, LabelUse::Keep);
         assert_eq!(kv.score, 85);
         assert_eq!(kv.depth, 2);
@@ -1413,5 +1468,24 @@ mod tests {
         let m1 = label_position(&mut se, nn, 1u64 << 0, 1u64 << 2, 1);
         assert_eq!(m1.use_, LabelUse::ProvenMate, "expected ProvenMate, got {:?} ({})", m1.use_, m1.reason);
         assert_eq!(m1.reason, "mate_proven_d1");
+    }
+
+    #[test]
+    fn label_position_harvests_nonempty_root_scores_and_matches_best() {
+        titanium::search::set_fut_sn(false);
+        let nn = Nnue::bundled_static();
+        let mut se = new_label_searcher(Some(nn), LABEL_TT_BITS);
+        let b = Board::start();
+        let lab = label_position(&mut se, nn, b.occ[0], b.occ[1], b.turn);
+        assert!(matches!(lab.use_, LabelUse::Keep | LabelUse::ProvenMate));
+        assert!(!lab.root_scores.is_empty(), "label_position must harvest non-empty root_scores");
+        if let Some(best) = lab.best {
+            let bpk = crate::data::pack12(best.from as i16, best.to, best.is_clone(), false);
+            assert!(
+                lab.root_scores.iter().any(|&(pk, _)| pk == bpk),
+                "harvested root_scores must contain best move"
+            );
+        }
+        assert!(rootq_from_label(&lab, &b, &b).is_some());
     }
 }

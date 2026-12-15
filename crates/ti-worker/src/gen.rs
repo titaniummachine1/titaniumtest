@@ -531,11 +531,12 @@ pub fn run_gen(args: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
     let explicit_rq = crate::flag_u64(args, "--rootq-every");
-    if use_armd && exp.is_none() && explicit_rq == Some(0) {
-        eprintln!("gen: --rootq-every 0 disables root-Q sidecar emission on the standard path (LAWS D24b); pass --experiment NAME");
+    let no_rootq = crate::has_flag(args, "--no-rootq");
+    if use_armd && exp.is_none() && (no_rootq || explicit_rq == Some(0)) {
+        eprintln!("gen: --no-rootq / --rootq-every 0 disables root-Q sidecar emission on the standard path (LAWS D24b); pass --experiment NAME");
         return ExitCode::FAILURE;
     }
-    let rootq_every: u64 = explicit_rq.unwrap_or(if use_armd { 16 } else { 0 });
+    let rootq_every: u64 = if !use_armd || no_rootq { 0 } else { explicit_rq.unwrap_or(1) };
     if use_armd {
         // NOTE (D2086): the D2078 fut-off + D2391 hot-EvalCache init lives AFTER the
         // identity block below — the main-engine identity check compares at bundled defaults.
@@ -939,22 +940,19 @@ pub fn run_gen(args: &[String]) -> ExitCode {
                                 lab_ts = ts;
                                 if rootq_every > 0
                                     && !matches!(lab.use_, crate::armlabel::LabelUse::DropPoison)
-                                    && crate::armlabel::passes_rootq_stratification(
-                                        &b,
-                                        crate::armlabel::ROOTQ_DEFAULT_MIN_EMPTIES,
-                                        crate::armlabel::ROOTQ_DEFAULT_MIN_MOVES,
-                                    )
                                 {
                                     strat_plies += 1;
                                     if (strat_plies - 1) % rootq_every == 0 {
-                                        let rq = crate::armlabel::label_root_q(&mut label_searcher, nn, &b);
-                                        cnt.armd_nodes.fetch_add(rq.nodes, Ordering::Relaxed);
-                                        if rq.poisoned {
-                                            cnt.rootq_poison.fetch_add(1, Ordering::Relaxed);
-                                        } else {
-                                            let parent = prev_board.unwrap_or(b);
-                                            rq_frames.push(crate::armlabel::rootq_frame_bytes(&parent, &b, &rq.moves));
-                                            cnt.rootq_frames.fetch_add(1, Ordering::Relaxed);
+                                        // Zero-cost harvest directly from `lab.root_scores` (0 extra nodes searched).
+                                        let parent = prev_board.unwrap_or(b);
+                                        match crate::armlabel::rootq_from_label(&lab, &parent, &b) {
+                                            Some(frame) => {
+                                                rq_frames.push(frame);
+                                                cnt.rootq_frames.fetch_add(1, Ordering::Relaxed);
+                                            }
+                                            None => {
+                                                cnt.rootq_poison.fetch_add(1, Ordering::Relaxed);
+                                            }
                                         }
                                     }
                                 }
