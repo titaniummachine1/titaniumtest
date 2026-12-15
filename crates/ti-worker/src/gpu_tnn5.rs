@@ -10,7 +10,7 @@ use bullet_trainer::{
     reader::ReadMapLoader,
     run::{DefaultDevice, TrainingSchedule, TrainingSteps, train},
 };
-use titanium::board::SQUARES;
+use titanium::board::{Board, SQUARES};
 use titanium::nnfeat::{self, DELTA_BINS, GLOBAL_K};
 use titanium::nnue::Nnue;
 use titanium::pat3::{self, BORDER_D4_TOTAL, D4_RADII, POOL_REGIONS};
