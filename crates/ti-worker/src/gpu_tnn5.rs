@@ -1213,6 +1213,7 @@ fn sn4_pcgrad_loop<G: Gpu, S: bullet_trainer::optimiser::OptimiserState<G>>(
                 std::process::exit(2);
             }
             let ckpt_dir = format!("{}/bullet_ckpt", c.out);
+            let _ = std::fs::create_dir_all(&ckpt_dir);
             if opt.write_to_checkpoint(&ckpt_dir).is_ok() {
                 let _ = std::fs::write(format!("{}/gpu_state.txt", c.out), format!("{sbn}"));
                 let _ = std::fs::write(format!("{}/eval_state.txt", c.out), format!("{best:.12} {batches_flat} {flat_epochs_done} {since_best} {drops}"));
