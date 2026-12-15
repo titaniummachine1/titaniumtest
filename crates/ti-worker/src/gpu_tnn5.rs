@@ -533,7 +533,7 @@ fn build_sn4(
         .add_dense("sctarget", (1, 1))
         .add_dense("one", (1, 1));
 
-    let mapper = ModelInputsMapper::build(&inputs, move |r: &Rec, step, ((((((((((((pats, pats_opp), bk), bk13), target), wt), db_us), bk_db), glob), lam), sctarget), one)| {
+    let mapper = ModelInputsMapper::build(&inputs, move |r: &Rec, step, ((((((((((pats, pats_opp), bk), bk13), target), wt), db_us), bk_db), glob), lam), sctarget), one)| {
         let mode = mode_for(d4, holdout, r, step.total_batches());
         let b = mapper::board_of(r, mode);
         let mut idx = [0u16; SQUARES];
@@ -590,7 +590,7 @@ fn build_sn4(
         // bk sparse input set above from the computed bucket index.
     });
 
-    let defn = ModelDefinition::build(&inputs, move |b, ((((((((((((pats, pats_opp), bucket), bk13), target), wt), db_us), bk_db), glob), lam), sctarget), one)| {
+    let defn = ModelDefinition::build(&inputs, move |b, ((((((((((pats, pats_opp), bucket), bk13), target), wt), db_us), bk_db), glob), lam), sctarget), one)| {
         let lutw = b.new_weights("lutw", (w, BORDER_D4_TOTAL), InitSettings::Zeroed);
         let dw = b.new_weights("dw", (w, D4_RADII), InitSettings::Zeroed);
         let dwb = b.new_weights("dwb", (w, 1), InitSettings::Zeroed);
