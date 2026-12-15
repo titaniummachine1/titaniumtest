@@ -731,10 +731,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let mut all_games = if paths.iter().any(|p| !p.is_empty()) { load_items(&paths, max_pos)? } else { Vec::new() };
     stamp_v2(&mut all_games, &nn);
     let tau = crate::flag_f64(args, "--tau").unwrap_or(30.0) as f32;
-    let mut rootq_items: Vec<PolItem> = match f("--rootq") {
-        Some(p) => load_rootq_items(&p, tau, max_pos)?,
-        None => Vec::new(),
-    };
+    // --rootq accepts a comma-separated list of frame files (shards); pos_id is
+    // offset per file so position groups stay contiguous for stamp/split.
+    let mut rootq_items: Vec<PolItem> = Vec::new();
+    if let Some(p) = f("--rootq") {
+        for (fi, path) in p.split(',').filter(|s| !s.is_empty()).enumerate() {
+            let mut items = load_rootq_items(path, tau, max_pos)?;
+            let off = (fi as u32).wrapping_mul(10_000_000);
+            for it in &mut items {
+                it.pos_id = it.pos_id.wrapping_add(off);
+            }
+            rootq_items.extend(items);
+        }
+    }
     stamp_v2(&mut rootq_items, &nn);
     let mut tdat_items: Vec<PolItem> = match f("--tdat") {
         Some(stem) => load_tdat_items(&stem, max_pos)?,
