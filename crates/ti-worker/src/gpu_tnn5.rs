@@ -709,6 +709,81 @@ pub fn run_sn4(c: GpuCfg, lam_max: f32) -> Result<(), String> {
     train_with(opt, c, base, mapper, None, teacher)
 }
 
+/// SN4 asymmetric LUT gradient projection (Gemini Q3, D2470): merge SmallNet grads
+/// into BigNet grads in-place. Per LUT row: if dot(g_sn, g_big) < 0, subtract the
+/// parallel component (g_sn,proj = g_sn - (dot/norm2)*g_big) so SmallNet never
+/// reverses a BigNet feature direction; BigNet grads are never projected.
+/// mask16 (16+16 partition arm): SmallNet contributes nothing on channels 0..16
+/// (merged grad there is exactly g_big). Buffers are row-major [rows][cols].
+pub fn sn4_project_and_merge(g_big: &mut [f32], g_sn: &[f32], rows: usize, cols: usize, mask16: bool) {
+    debug_assert_eq!(g_big.len(), rows * cols);
+    debug_assert_eq!(g_sn.len(), rows * cols);
+    for r in 0..rows {
+        let base = r * cols;
+        let mut dot = 0f32;
+        let mut norm2 = 0f32;
+        for c in 0..cols {
+            let gb = g_big[base + c];
+            let gs = if mask16 && c < 16 { 0.0 } else { g_sn[base + c] };
+            dot += gb * gs;
+            norm2 += gb * gb;
+        }
+        let alpha = if dot < 0.0 { dot / (norm2 + 1e-12) } else { 0.0 };
+        for c in 0..cols {
+            if mask16 && c < 16 {
+                continue;
+            }
+            let gs = g_sn[base + c];
+            g_big[base + c] += gs - alpha * g_big[base + c];
+        }
+    }
+}
+
+#[cfg(test)]
+mod sn4_tests {
+    use super::sn4_project_and_merge;
+
+    #[test]
+    fn projection_no_conflict_passthrough() {
+        // g_sn aligned with g_big (dot > 0): merged = g_big + g_sn verbatim.
+        let mut gb = vec![1.0f32, 2.0, 3.0, 4.0];
+        let gs = vec![0.5f32, 1.0, 1.5, 2.0];
+        sn4_project_and_merge(&mut gb, &gs, 1, 4, false);
+        assert_eq!(gb, vec![1.5, 3.0, 4.5, 6.0]);
+    }
+
+    #[test]
+    fn projection_conflict_orthogonalizes() {
+        // g_sn = -g_big (dot < 0): projected g_sn must be orthogonal to g_big.
+        let mut gb = vec![1.0f32, 2.0, 3.0, 4.0];
+        let gs = vec![-1.0f32, -2.0, -3.0, -4.0];
+        let gb0 = gb.clone();
+        sn4_project_and_merge(&mut gb, &gs, 1, 4, false);
+        // merged - gb0 is the projected g_sn; its dot with gb0 must vanish.
+        let proj: Vec<f32> = gb.iter().zip(&gb0).map(|(m, b)| m - b).collect();
+        let dot: f32 = proj.iter().zip(&gb0).map(|(p, b)| p * b).sum();
+        assert!(dot.abs() < 1e-5, "projected dot should be ~0, got {dot}");
+    }
+
+    #[test]
+    fn projection_mask16_protects_channels() {
+        // 32 cols, mask16: merged cols 0..16 stay exactly g_big even under conflict.
+        let cols = 32;
+        let mut gb: Vec<f32> = (0..cols).map(|c| (c as f32) * 0.25 + 0.5).collect();
+        let gb0 = gb.clone();
+        let gs: Vec<f32> = gb0.iter().map(|b| -b).collect();
+        sn4_project_and_merge(&mut gb, &gs, 1, cols, true);
+        for c in 0..16 {
+            assert_eq!(gb[c], gb0[c], "protected channel {c} must be untouched");
+        }
+        // Global invariant: merged grad preserves BigNet direction norm exactly
+        // (dot(merged, g_big) == ||g_big||^2), even under masking+conflict.
+        let dot_all: f32 = gb.iter().zip(&gb0).map(|(m, b)| m * b).sum();
+        let norm2: f32 = gb0.iter().map(|b| b * b).sum();
+        assert!((dot_all - norm2).abs() < 1e-3, "merged dot {dot_all} must equal norm2 {norm2}");
+    }
+}
+
 fn rewrite_val_rows(rows: &mut [Rec], threads: usize, rw: Option<crate::targets::Rw>, teacher: Option<&Nnue>, teacher_weight: f32) {
     if rw.is_none() && (teacher.is_none() || teacher_weight <= 0.0) {
         return;
