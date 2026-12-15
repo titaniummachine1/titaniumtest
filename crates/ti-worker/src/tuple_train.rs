@@ -135,7 +135,7 @@ fn build_graph(hidden: usize) -> (ModelInputsMapper<TupItem>, ModelDefinition) {
 
 #[derive(Clone)]
 pub struct TupW {
-    pub emb: Vec<f32>, // col-major (H x 3321): emb[id*H+d]... bullet layout (rows=H): index d*TOTAL+id? see dump note
+    pub emb: Vec<f32>, // bullet column-major (H x 3321): emb[id*H + d]
     pub w: Vec<f32>,
     pub b: f32,
     pub hidden: usize,
@@ -192,7 +192,8 @@ fn load_w(path: &str, hidden: usize) -> Result<TupW, String> {
     Ok(TupW { emb, w, b, hidden })
 }
 
-/// Bullet stores (rows, cols) weights row-major: emb index = d*TOTAL + id.
+/// Bullet stores (rows, cols) weights column-major: emb index = id*H + d
+/// (same convention as pol2_train PolW). Engine TPOL32 layout is also [id*H+d].
 /// Export TPOL32: header + i8 emb in engine layout [id*H+d], w f32, b f32.
 fn export_tpol32(s: &TupW) -> Vec<u8> {
     let h = s.hidden;
@@ -205,11 +206,8 @@ fn export_tpol32(s: &TupW) -> Vec<u8> {
     out.extend_from_slice(b"TPOL32");
     out.extend_from_slice(&(h as u32).to_le_bytes());
     out.extend_from_slice(&scale.to_le_bytes());
-    for id in 0..BORDER_D4_TOTAL {
-        for d in 0..h {
-            let v = s.emb[d * BORDER_D4_TOTAL + id];
-            out.push((v / scale).round().clamp(-127.0, 127.0) as i8 as u8);
-        }
+    for &v in &s.emb {
+        out.push((v / scale).round().clamp(-127.0, 127.0) as i8 as u8);
     }
     for &v in &s.w {
         out.extend_from_slice(&v.to_le_bytes());
@@ -225,7 +223,7 @@ fn val_metrics(s: &TupW, val: &[TupItem]) -> (f64, f64, f64) {
         let mut acc = vec![0f32; h];
         for &id in it.ids.iter() {
             for d in 0..h {
-                acc[d] += s.emb[d * BORDER_D4_TOTAL + id as usize];
+                acc[d] += s.emb[id as usize * h + d];
             }
         }
         let pred: f32 = acc.iter().zip(s.w.iter()).map(|(a, w)| a * w).sum::<f32>() + s.b;
@@ -299,6 +297,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let val_cb = val_rows.clone();
     let out_best = format!("{out}/best_weights.bin");
     let out_best_cb = out_best.clone();
+    let out_tpol_cb = format!("{out}/tuple32.tpol32");
     let mut best_mse = f64::MAX;
     let mut flat = 0usize;
     let reg_cb = reg.clone();
@@ -312,6 +311,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
             best_mse = mse;
             flat = 0;
             let _ = std::fs::write(&out_best_cb, dump_w(&w));
+            let _ = std::fs::write(&out_tpol_cb, export_tpol32(&w));
         } else {
             flat += 1;
             if flat >= 4 {
