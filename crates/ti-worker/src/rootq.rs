@@ -349,3 +349,89 @@ pub fn run(args: &[String]) -> Result<(), String> {
     );
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read as _;
+
+    /// Identify the original labeler net of rootq_armd_s0of4.bin by exact replication:
+    /// the true labeler (same armlabel code path + cold TT) must reproduce stored Qs
+    /// bit-for-bit on the first frames. Run: cargo test -p ti-worker rootq_labeler_fingerprint -- --ignored --nocapture
+    /// NOTE (D2460): label_root_q now harvests internal root evals (single search);
+    /// stored frames predate that change (per-child gold searches), so exact counts
+    /// will read low by design — correlation, not exactness, is the meaningful check.
+    #[test]
+    #[ignore]
+    fn rootq_labeler_fingerprint() {
+        let _ = crate::armlabel::init_label_process("rootq-fingerprint");
+        let mut buf = Vec::new();
+        std::fs::File::open(r"C:\gitProjects\titanium-ataxx\data\sn2_pairs\experiments\rootq_armd_s0of4.bin")
+            .unwrap()
+            .read_to_end(&mut buf)
+            .unwrap();
+        let mut frames = Vec::new();
+        let mut off = 0usize;
+        while frames.len() < 3 && off + 4 <= buf.len() {
+            let ln = u32::from_le_bytes(buf[off..off + 4].try_into().unwrap()) as usize;
+            let body = &buf[off + 4..off + 4 + ln];
+            let c0 = u64::from_le_bytes(body[16..24].try_into().unwrap());
+            let c1 = u64::from_le_bytes(body[24..32].try_into().unwrap());
+            let ct = body[33];
+            let n = u16::from_le_bytes(body[34..36].try_into().unwrap()) as usize;
+            let mut mv = Vec::new();
+            for k in 0..n {
+                let pk = u16::from_le_bytes(body[36 + 4 * k..38 + 4 * k].try_into().unwrap());
+                let q = i16::from_le_bytes(body[38 + 4 * k..40 + 4 * k].try_into().unwrap());
+                mv.push((pk, q));
+            }
+            frames.push((Board::from_occ(c0, c1, 0, ct), mv));
+            off += 4 + ln;
+        }
+        let nets: Vec<(&str, &'static titanium::nnue::Nnue)> = vec![
+            ("champion_bundled", titanium::nnue::Nnue::bundled_static()),
+            (
+                "t5b4p",
+                Box::leak(Box::new(
+                    titanium::nnue::Nnue::load(r"C:\gitProjects\titanium-ataxx\data\nnue\t5b4p_routea.tnn").unwrap(),
+                )),
+            ),
+        ];
+        for (label, nn) in nets {
+            let mut se = crate::armlabel::new_label_searcher(Some(nn), crate::armlabel::LABEL_TT_BITS);
+            let (mut exact, mut total, mut se_sum) = (0usize, 0usize, 0f64);
+            let mut diffs: Vec<i32> = Vec::new();
+            let (mut argmax_hit, mut argmax_tot) = (0usize, 0usize);
+            for (child, stored) in &frames {
+                let rq = crate::armlabel::label_root_q(&mut se, nn, child);
+                let got: std::collections::HashMap<u16, i16> = rq.moves.iter().copied().collect();
+                let best_gold = stored.iter().max_by_key(|(_, q)| *q).map(|(pk, _)| *pk);
+                let best_got = rq.moves.iter().max_by_key(|(_, q)| *q).map(|(pk, _)| *pk);
+                if best_gold.is_some() {
+                    argmax_tot += 1;
+                    if best_gold == best_got {
+                        argmax_hit += 1;
+                    }
+                }
+                for (pk, q) in stored {
+                    total += 1;
+                    match got.get(pk) {
+                        Some(gq) => {
+                            diffs.push((*gq as i32 - *q as i32).abs());
+                            if *gq == *q {
+                                exact += 1;
+                            }
+                            se_sum += (*gq as f64 - *q as f64).powi(2);
+                        }
+                        None => se_sum += (*q as f64).powi(2),
+                    }
+                }
+                eprintln!("  frame turn={} got_n={} stored_n={} poisoned={} nodes={}", child.turn, rq.moves.len(), stored.len(), rq.poisoned, rq.nodes);
+            }
+            diffs.sort();
+            let med = if diffs.is_empty() { -1 } else { diffs[diffs.len() / 2] };
+            let p90 = if diffs.is_empty() { -1 } else { diffs[(diffs.len() * 9) / 10] };
+            println!("labeler {label}: exact {exact}/{total} rmse={:.1} med_abs_diff={med} p90={p90} argmax {argmax_hit}/{argmax_tot}", (se_sum / total as f64).sqrt());
+        }
+    }
+}

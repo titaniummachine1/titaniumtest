@@ -823,47 +823,53 @@ pub struct RootQResult {
     pub reasons: Vec<&'static str>,
 }
 
-/// Score every unique legal resulting move of `child` using canonical `armD` (`label_position`).
-/// Returns `poisoned=true` (with `moves` cleared) if ANY child hits `LabelUse::DropPoison` so callers
-/// never write or train on poisoned policy targets (`LAWS D24b`).
+/// Score every legal move of `child` from the engine's OWN root search (internal root
+/// evals, user spec D2460): ONE canonical `armD` label search at the position decides
+/// depth/quality/poison (`label_position`), then ONE harvest search at the picked depth
+/// whose per-move root scores (`SearchResult.root_scores`, side-to-move POV cp) become
+/// the frame Qs. Replaces the former per-child full-research loop (~62x cost). Frame
+/// format and Q convention (parent-POV cp, clamped ±30000) are unchanged; scouted moves
+/// carry fail-soft bound scores from the root PVS window, as the engine itself sees them.
+/// Returns `poisoned=true` if the root label is `LabelUse::DropPoison` so callers never
+/// write or train on poisoned policy targets (`LAWS D24b`).
 pub fn label_root_q(se: &mut Searcher, nn: &Nnue, child: &Board) -> RootQResult {
-    let mut seen: HashSet<(u64, u64)> = HashSet::new();
+    let lab = label_position(se, nn, child.occ[0], child.occ[1], child.turn);
+    let nodes0 = lab.nodes;
+    if matches!(lab.use_, LabelUse::DropPoison) {
+        return RootQResult { moves: Vec::new(), nodes: nodes0, proven_moves: 0, poisoned: true, reasons: vec![lab.reason] };
+    }
+    // Terminal (depth 0 from bz_over) or pass-only board: legacy empty-frame convention.
+    if lab.depth == 0 || child.legal_moves().iter().all(|m| m.is_pass()) {
+        return RootQResult { moves: vec![(0xFFF, 0)], nodes: nodes0, proven_moves: 0, poisoned: false, reasons: vec![lab.reason] };
+    }
+    // Harvest at the full armD cap depth with the standard fuse budget (one search's
+    // worth of nodes, distributed by the engine across all root moves) — the picked
+    // label depth alone is too shallow for per-move bound quality.
+    let cap_d = 10u32.min(child.empty().count_ones() + 2).max(2);
+    let limits = SearchLimits { time: None, max_nodes: Some(FUSE_NODES), max_depth: cap_d as u8 };
+    let r = se.search_bz(child, &limits);
+    let nodes = nodes0 + r.nodes;
+    let mut seen: HashSet<u16> = HashSet::new();
     let mut moves: Vec<(u16, i16)> = Vec::new();
-    let mut nodes = 0u64;
     let mut proven_moves = 0usize;
-    let mut poisoned = false;
-    let mut reasons = Vec::new();
-    let ms = child.legal_moves();
-    for m in ms.iter() {
+    for &(m, s) in &r.root_scores {
         if m.is_pass() {
             continue;
         }
-        let nc = child.make(m);
-        if !seen.insert((nc.occ[0], nc.occ[1])) {
+        let pk = crate::data::pack12(m.from as i16, m.to, m.is_clone(), false);
+        if !seen.insert(pk) {
             continue;
         }
-        let lab = label_position(se, nn, nc.occ[0], nc.occ[1], nc.turn);
-        nodes += lab.nodes;
-        reasons.push(lab.reason);
-        let q = match lab.use_ {
-            LabelUse::DropPoison => {
-                poisoned = true;
-                moves.clear();
-                break;
-            }
-            LabelUse::ProvenMate => {
-                proven_moves += 1;
-                let s = if lab.score > 0 { 29_000 } else { -29_000 };
-                (-s).clamp(-30_000, 30_000) as i16
-            }
-            LabelUse::Keep | LabelUse::SkipTooEasy => (-lab.score).clamp(-30_000, 30_000) as i16,
-        };
-        moves.push((crate::data::pack12(m.from as i16, m.to, m.is_clone(), false), q));
+        if s.abs() >= 29_000 {
+            proven_moves += 1;
+        }
+        moves.push((pk, s.clamp(-30_000, 30_000) as i16));
     }
-    if !poisoned && moves.is_empty() {
+    let poisoned = moves.is_empty();
+    if moves.is_empty() {
         moves.push((0xFFF, 0));
     }
-    RootQResult { moves, nodes, proven_moves, poisoned, reasons }
+    RootQResult { moves, nodes, proven_moves, poisoned, reasons: vec![lab.reason] }
 }
 
 /// Serialize a root-Q frame (`pol3_train::load_rootq_items` binary layout, 4-byte padded).

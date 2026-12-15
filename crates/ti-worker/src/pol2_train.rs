@@ -48,6 +48,10 @@ pub struct PolItem {
     pub soft: f32,
     /// Per-item loss weight (hard: 8 for target movers / 1 else; root-q soft: 1).
     pub wt: f32,
+    /// Policy3 v2: SN3-aligned phase bucket (0..12); stamped post-load by pol3 (0 = unset).
+    pub bucket: u8,
+    /// Policy3 v2: static eval (cp, item-board POV via eval_with_dis s57=0) of the item board.
+    pub parent_eval: f32,
 }
 
 fn sq_xy(sq: u8) -> (i32, i32) {
@@ -116,6 +120,8 @@ pub fn items_for_parent(b: &Board, parent: Option<&Board>, pv0: &str, pos_id: u3
             dest_dirty: (dirty >> to) & 1 == 1,
             soft: if target { 1.0 } else { 0.0 },
             wt: if target { 8.0 } else { 1.0 },
+            bucket: 0,
+            parent_eval: 0.0,
         });
         let _ = me;
     }

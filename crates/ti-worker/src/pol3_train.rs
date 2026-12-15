@@ -134,6 +134,48 @@ pub fn orient_of(white: u64, black: u64, sq: usize) -> u8 {
     }
 }
 
+/// Policy3 v2 bucket count (SN3-aligned reachability buckets, engine sn3_bucket mirror).
+pub const POL3_NB: usize = 13;
+
+/// SN3-aligned bucket (mirror engine sn3_bucket; dilate2 = box1(box1(stones)), playable excludes blk).
+fn pol3_bucket(occ0: u64, occ1: u64, blk: u64, empties: usize) -> u8 {
+    let stones = occ0 | occ1;
+    let playable = !blk & ((1u64 << 49) - 1);
+    let unreached = (playable & !stones) & !box1(box1(stones));
+    let u = usize::from(unreached != 0);
+    (match empties {
+        38.. => u,
+        30..=37 => 2 + u,
+        23..=29 => 4 + u,
+        17..=22 => 6 + u,
+        13..=16 => 8,
+        10..=12 => 9,
+        7..=9 => 10,
+        4..=6 => 11,
+        _ => 12,
+    }) as u8
+}
+
+/// Stamp v2 fields (bucket + static parent-eval of the item board via eval_with_dis s57=0 —
+/// the exact inference-time definition) onto every contiguous position group. One eval/position.
+fn stamp_v2(items: &mut [PolItem], nn: &titanium::nnue::Nnue) {
+    let mut i = 0usize;
+    while i < items.len() {
+        let b = Board::from_occ(items[i].occ0, items[i].occ1, items[i].blk, items[i].turn);
+        let bk = pol3_bucket(items[i].occ0, items[i].occ1, items[i].blk, b.empty().count_ones() as usize);
+        let pe = nn.eval_with_dis(&b, 0).0 as f32;
+        let mut j = i + 1;
+        while j < items.len() && items[j].pos_id == items[i].pos_id {
+            j += 1;
+        }
+        for it in &mut items[i..j] {
+            it.bucket = bk;
+            it.parent_eval = pe;
+        }
+        i = j;
+    }
+}
+
 #[derive(Clone)]
 struct Pol3Reader {
     rows: Arc<Vec<PolItem>>,
@@ -173,15 +215,16 @@ fn build_graph(qat_s: Option<f32>, lut: Arc<Vec<f32>>) -> (ModelInputsMapper<Pol
         .add_dense("es", (D, 1))
         .add_dense("odoh", (8, 1))
         .add_dense("osoh", (8, 1))
-        .add_dense("cheap", (5, 1))
+        .add_dense("cheap", (6, 1))
         .add_dense("flipoh", (9, 1))
         .add_dense("distoh", (7, 1))
         .add_dense("jumpf", (1, 1))
         .add_dense("target", (1, 1))
-        .add_dense("wt", (1, 1));
+        .add_dense("wt", (1, 1))
+        .add_sparse("bucket", (POL3_NB, 1), 1);
     let mapper = ModelInputsMapper::build(
         &inputs,
-        move |r: &PolItem, _step, (((((((((ed, es), odoh), osoh), cheap), flipoh), distoh), jf), target), wt)| {
+        move |r: &PolItem, _step, (((((((((ed, es), odoh), osoh), cheap), flipoh), distoh), jf), target), wt), bucket)| {
             let b = Board::from_occ(r.occ0, r.occ1, r.blk, r.turn);
             let mut ids = [0u16; 49];
             titanium::pat3::extract_49_border_d4(b.occ[0], b.occ[1], &mut ids);
@@ -206,6 +249,8 @@ fn build_graph(qat_s: Option<f32>, lut: Arc<Vec<f32>>) -> (ModelInputsMapper<Pol
             cheap[2] = r.from_holes as f32 / 8.0;
             cheap[3] = r.cheb as f32 / 2.0;
             cheap[4] = r.recapture as f32 / 8.0;
+            cheap[5] = (r.parent_eval / 400.0).clamp(-1.0, 1.0);
+            bucket[0] = r.bucket as i32;
             flipoh.fill(0.0);
             flipoh[r.flips.min(8) as usize] = 1.0;
             distoh.fill(0.0);
@@ -215,7 +260,7 @@ fn build_graph(qat_s: Option<f32>, lut: Arc<Vec<f32>>) -> (ModelInputsMapper<Pol
             wt[0] = r.wt;
         },
     );
-    let defn = ModelDefinition::build(&inputs, move |b, (((((((((ed, es), odoh), osoh), cheap), flipoh), distoh), jf), target), wt)| {
+    let defn = ModelDefinition::build(&inputs, move |b, (((((((((ed, es), odoh), osoh), cheap), flipoh), distoh), jf), target), wt), bucket)| {
         macro_rules! qat {
             ($w:expr, $s:expr) => {
                 if qat_s.is_some() {
@@ -226,20 +271,21 @@ fn build_graph(qat_s: Option<f32>, lut: Arc<Vec<f32>>) -> (ModelInputsMapper<Pol
             };
         }
         let s = qat_s.unwrap_or(1.0);
-        let wd = qat!(b.new_weights("wd", (1, D), InitSettings::Normal { mean: 0.0, stdev: 0.1 }), s);
-        let ws = qat!(b.new_weights("ws", (1, D), InitSettings::Normal { mean: 0.0, stdev: 0.1 }), s);
-        let wcc = qat!(b.new_weights("wcc", (1, 5), InitSettings::Zeroed), s);
-        let wjc = qat!(b.new_weights("wjc", (1, 5), InitSettings::Zeroed), s);
+        let wdc = qat!(b.new_weights("wdc", (POL3_NB, D), InitSettings::Normal { mean: 0.0, stdev: 0.1 }), s);
+        let wdj = qat!(b.new_weights("wdj", (POL3_NB, D), InitSettings::Normal { mean: 0.0, stdev: 0.1 }), s);
+        let ws = qat!(b.new_weights("ws", (POL3_NB, D), InitSettings::Normal { mean: 0.0, stdev: 0.1 }), s);
+        let wcc = qat!(b.new_weights("wcc", (POL3_NB, 6), InitSettings::Zeroed), s);
+        let wjc = qat!(b.new_weights("wjc", (POL3_NB, 6), InitSettings::Zeroed), s);
         let flipb = qat!(b.new_weights("flipb", (1, 9), InitSettings::Zeroed), s);
         let distb = qat!(b.new_weights("distb", (1, 7), InitSettings::Zeroed), s);
         let wo_d = qat!(b.new_weights("wod", (1, 8), InitSettings::Zeroed), s);
         let wo_s = qat!(b.new_weights("wos", (1, 8), InitSettings::Zeroed), s);
         let winter = qat!(b.new_weights("winter", (1, D), InitSettings::Zeroed), s);
-        let bc = qat!(b.new_weights("bc", (1, 1), InitSettings::Zeroed), s);
-        let bj = qat!(b.new_weights("bj", (1, 1), InitSettings::Zeroed), s);
-        let clone_l = wd.matmul(ed) + wcc.matmul(cheap) + wo_d.matmul(odoh) + bc;
+        let bc = qat!(b.new_weights("bc", (POL3_NB, 1), InitSettings::Zeroed), s);
+        let bj = qat!(b.new_weights("bj", (POL3_NB, 1), InitSettings::Zeroed), s);
+        let clone_l = wdc.matmul(ed).select(bucket) + wcc.matmul(cheap).select(bucket) + wo_d.matmul(odoh) + bc.select(bucket);
         let inter = winter.matmul(es * ed);
-        let jump_l = ws.matmul(es) + wd.matmul(ed) + inter + flipb.matmul(flipoh) + distb.matmul(distoh) + wjc.matmul(cheap) + wo_d.matmul(odoh) + wo_s.matmul(osoh) + bj;
+        let jump_l = ws.matmul(es).select(bucket) + wdj.matmul(ed).select(bucket) + inter + flipb.matmul(flipoh) + distb.matmul(distoh) + wjc.matmul(cheap).select(bucket) + wo_d.matmul(odoh) + wo_s.matmul(osoh) + bj.select(bucket);
         let logit = clone_l * (jf * -1.0 + 1.0) + jump_l * jf;
         let loss = (logit.sigmoid().power_error(target, 2.0) * wt).reduce_sum_batch();
         (Some(loss), vec![("logit".to_string(), logit)])
@@ -249,17 +295,18 @@ fn build_graph(qat_s: Option<f32>, lut: Arc<Vec<f32>>) -> (ModelInputsMapper<Pol
 
 #[derive(Clone)]
 pub struct Pol3W {
-    pub wd: Vec<f32>,
+    pub wdc: Vec<f32>,
+    pub wdj: Vec<f32>,
     pub ws: Vec<f32>,
+    pub winter: Vec<f32>,
     pub wcc: Vec<f32>,
     pub wjc: Vec<f32>,
     pub flipb: Vec<f32>,
     pub distb: Vec<f32>,
     pub wo_d: Vec<f32>,
     pub wo_s: Vec<f32>,
-    pub winter: Vec<f32>,
-    pub bc: f32,
-    pub bj: f32,
+    pub bc: Vec<f32>,
+    pub bj: Vec<f32>,
 }
 
 fn wget(w: &ModelWeights, id: &str) -> Vec<f32> {
@@ -271,17 +318,18 @@ fn wget(w: &ModelWeights, id: &str) -> Vec<f32> {
 
 fn extract(w: &ModelWeights) -> Pol3W {
     Pol3W {
-        wd: wget(w, "wd"),
+        wdc: wget(w, "wdc"),
+        wdj: wget(w, "wdj"),
         ws: wget(w, "ws"),
+        winter: wget(w, "winter"),
         wcc: wget(w, "wcc"),
         wjc: wget(w, "wjc"),
         flipb: wget(w, "flipb"),
         distb: wget(w, "distb"),
         wo_d: wget(w, "wod"),
         wo_s: wget(w, "wos"),
-        winter: wget(w, "winter"),
-        bc: wget(w, "bc")[0],
-        bj: wget(w, "bj")[0],
+        bc: wget(w, "bc"),
+        bj: wget(w, "bj"),
     }
 }
 
@@ -290,7 +338,8 @@ fn set_w(w: &mut ModelWeights, id: &str, v: &[f32]) {
 }
 
 fn load_graph(w: &mut ModelWeights, s: &Pol3W) {
-    set_w(w, "wd", &s.wd);
+    set_w(w, "wdc", &s.wdc);
+    set_w(w, "wdj", &s.wdj);
     set_w(w, "ws", &s.ws);
     set_w(w, "wcc", &s.wcc);
     set_w(w, "wjc", &s.wjc);
@@ -299,20 +348,18 @@ fn load_graph(w: &mut ModelWeights, s: &Pol3W) {
     set_w(w, "wod", &s.wo_d);
     set_w(w, "wos", &s.wo_s);
     set_w(w, "winter", &s.winter);
-    set_w(w, "bc", &[s.bc]);
-    set_w(w, "bj", &[s.bj]);
+    set_w(w, "bc", &s.bc);
+    set_w(w, "bj", &s.bj);
 }
 
 pub fn dump_w(w: &Pol3W) -> Vec<u8> {
     let mut out = Vec::new();
-    for v in [&w.wd, &w.ws, &w.wcc, &w.wjc, &w.flipb, &w.distb, &w.wo_d, &w.wo_s, &w.winter] {
+    for v in [&w.wdc, &w.wdj, &w.ws, &w.winter, &w.wcc, &w.wjc, &w.flipb, &w.distb, &w.wo_d, &w.wo_s, &w.bc, &w.bj] {
         out.extend_from_slice(&(v.len() as u32).to_le_bytes());
         for &x in v.iter() {
             out.extend_from_slice(&x.to_le_bytes());
         }
     }
-    out.extend_from_slice(&w.bc.to_le_bytes());
-    out.extend_from_slice(&w.bj.to_le_bytes());
     out
 }
 
@@ -326,14 +373,12 @@ pub fn load_w(path: &str) -> Result<Pol3W, String> {
         *p += 4 * n;
         Ok(v)
     };
-    let (wd, ws, wcc, wjc, flipb, distb, wo_d, wo_s, winter) = (take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?);
-    let bc = f32::from_le_bytes(d[p..p + 4].try_into().unwrap());
-    let bj = f32::from_le_bytes(d[p + 4..p + 8].try_into().unwrap());
-    Ok(Pol3W { wd, ws, wcc, wjc, flipb, distb, wo_d, wo_s, winter, bc, bj })
+    let (wdc, wdj, ws, winter, wcc, wjc, flipb, distb, wo_d, wo_s, bc, bj) = (take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?, take(&mut p)?);
+    Ok(Pol3W { wdc, wdj, ws, winter, wcc, wjc, flipb, distb, wo_d, wo_s, bc, bj })
 }
 
 pub fn quant_scale(w: &Pol3W) -> f32 {
-    let mx = [&w.wd, &w.ws, &w.wcc, &w.wjc, &w.flipb, &w.distb, &w.wo_d, &w.wo_s, &w.winter]
+    let mx = [&w.wdc, &w.wdj, &w.ws, &w.winter, &w.wcc, &w.wjc, &w.flipb, &w.distb, &w.wo_d, &w.wo_s]
         .iter()
         .flat_map(|v| v.iter().cloned())
         .fold(0f32, f32::max)
@@ -346,17 +391,18 @@ pub fn logit_cpu(w: &Pol3W, lut: &[f32], r: &PolItem) -> f32 {
     let mut ids = [0u16; 49];
     titanium::pat3::extract_49_border_d4(b.occ[0], b.occ[1], &mut ids);
     let ed = &lut[ids[r.to as usize] as usize * D..(ids[r.to as usize] as usize + 1) * D];
-    let cheap = [r.flips as f32 / 8.0, r.dest_holes as f32 / 8.0, r.from_holes as f32 / 8.0, r.cheb as f32 / 2.0, r.recapture as f32 / 8.0];
+    let cheap = [r.flips as f32 / 8.0, r.dest_holes as f32 / 8.0, r.from_holes as f32 / 8.0, r.cheb as f32 / 2.0, r.recapture as f32 / 8.0, (r.parent_eval / 400.0).clamp(-1.0, 1.0)];
     let dot = |a: &[f32], x: &[f32]| a.iter().zip(x).map(|(p, q)| p * q).sum::<f32>();
+    let bk = (r.bucket as usize).min(POL3_NB - 1);
     let od = orient_of(b.occ[0], b.occ[1], r.to as usize).min(7) as usize;
-    let clone_l = dot(&w.wd, ed) + dot(&w.wcc, &cheap) + w.wo_d[od] + w.bc;
+    let clone_l = dot(&w.wdc[bk * D..bk * D + D], ed) + dot(&w.wcc[bk * 6..bk * 6 + 6], &cheap) + w.wo_d[od] + w.bc[bk];
     if !r.is_jump {
         return clone_l;
     }
     let es = &lut[ids[r.from as usize] as usize * D..(ids[r.from as usize] as usize + 1) * D];
     let inter: f32 = w.winter.iter().zip(es).zip(ed).map(|((wc, &x), &y)| wc * x * y).sum();
     let os = orient_of(b.occ[0], b.occ[1], r.from as usize).min(7) as usize;
-    dot(&w.ws, es) + dot(&w.wd, ed) + inter + w.flipb[r.flips.min(8) as usize] + w.distb[r.cheb.min(6) as usize] + dot(&w.wjc, &cheap) + w.wo_d[od] + w.wo_s[os] + w.bj
+    dot(&w.ws[bk * D..bk * D + D], es) + dot(&w.wdj[bk * D..bk * D + D], ed) + inter + w.flipb[r.flips.min(8) as usize] + w.distb[r.cheb.min(6) as usize] + dot(&w.wjc[bk * 6..bk * 6 + 6], &cheap) + w.wo_d[od] + w.wo_s[os] + w.bj[bk]
 }
 
 /// Split metrics: (overall, transition, fallback, clean-best, dirty-best) each (top1%, top3%, mrr).
@@ -475,6 +521,8 @@ pub fn load_rootq_items(path: &str, tau: f32, max_pos: usize) -> Result<Vec<PolI
                 dest_dirty: (dirty >> to) & 1 == 1,
                 soft: (weights[i] / z) as f32,
                 wt: 1.0,
+                bucket: 0,
+                parent_eval: 0.0,
             });
         }
         pos_id += 1;
@@ -612,27 +660,23 @@ pub fn export_tpol9(w: &Pol3W, inv_grid: f32) -> Vec<u8> {
     let dq = |x: f32| ((x / s).round().clamp(-127.0, 127.0)) * s;
     let mut out = Vec::new();
     out.extend_from_slice(b"TPOL9");
-    out.extend_from_slice(&(D as u32).to_le_bytes());
-    out.extend_from_slice(&5u32.to_le_bytes());
-    out.extend_from_slice(&0f32.to_le_bytes());
-    out.push(0);
-    out.push(0);
-    out.push(0);
-    for v in [&w.wd, &w.ws] {
+    out.extend_from_slice(&2u32.to_le_bytes());
+    out.extend_from_slice(&(POL3_NB as u32).to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    out.extend_from_slice(&[0u8; 3]);
+    for v in [&w.wdc, &w.wdj, &w.ws] {
         for &x in v.iter() {
             out.extend_from_slice(&(dq(x) * inv_grid).to_le_bytes());
-        }
-    }
-    for v in [&w.wcc, &w.wjc, &w.flipb, &w.distb, &w.wo_d, &w.wo_s] {
-        for &x in v.iter() {
-            out.extend_from_slice(&dq(x).to_le_bytes());
         }
     }
     for &x in &w.winter {
         out.extend_from_slice(&(dq(x) * inv_grid * inv_grid).to_le_bytes());
     }
-    out.extend_from_slice(&dq(w.bc).to_le_bytes());
-    out.extend_from_slice(&dq(w.bj).to_le_bytes());
+    for v in [&w.wcc, &w.wjc, &w.flipb, &w.distb, &w.wo_d, &w.wo_s, &w.bc, &w.bj] {
+        for &x in v.iter() {
+            out.extend_from_slice(&dq(x).to_le_bytes());
+        }
+    }
     out
 }
 
@@ -682,17 +726,21 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
     let inv_grid = 1.0 / (1u32 << sh_grid) as f32;
     let lut = Arc::new(trunk.lut.clone());
+    let nn = titanium::nnue::Nnue::load(&trunk_path).map_err(|e| format!("load trunk net {trunk_path}: {e}"))?;
     let paths: Vec<String> = games_s.split(',').map(|s| s.trim().to_string()).collect();
-    let all_games = if paths.iter().any(|p| !p.is_empty()) { load_items(&paths, max_pos)? } else { Vec::new() };
+    let mut all_games = if paths.iter().any(|p| !p.is_empty()) { load_items(&paths, max_pos)? } else { Vec::new() };
+    stamp_v2(&mut all_games, &nn);
     let tau = crate::flag_f64(args, "--tau").unwrap_or(30.0) as f32;
-    let rootq_items: Vec<PolItem> = match f("--rootq") {
+    let mut rootq_items: Vec<PolItem> = match f("--rootq") {
         Some(p) => load_rootq_items(&p, tau, max_pos)?,
         None => Vec::new(),
     };
-    let tdat_items: Vec<PolItem> = match f("--tdat") {
+    stamp_v2(&mut rootq_items, &nn);
+    let mut tdat_items: Vec<PolItem> = match f("--tdat") {
         Some(stem) => load_tdat_items(&stem, max_pos)?,
         None => Vec::new(),
     };
+    stamp_v2(&mut tdat_items, &nn);
     // Stage-B blend: hard pool (games+tdat) split by pos%10; root-q train copies duplicated
     // to hit --rootq-mix effective share (default 0.3) so soft pi* is not diluted ~23:1.
     let rootq_mix = crate::flag_f64(args, "--rootq-mix").unwrap_or(0.3);
@@ -799,7 +847,14 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let reg = crate::gpusf::SfReg::<_>::default();
     let params = crate::gpumuon::MuonSfParams {
         sf: crate::gpusf::SfParams { reg: reg.clone(), ..Default::default() },
-        shapes: vec![crate::gpumuon::MuonShape { name: "emb".into(), size: 8 * 49, rows: 8, cols: 49, buckets: 1 }],
+        shapes: vec![
+            crate::gpumuon::MuonShape { name: "emb".into(), size: 8 * 49, rows: 8, cols: 49, buckets: 1 },
+            crate::gpumuon::MuonShape { name: "wdc".into(), size: POL3_NB * D, rows: 1, cols: D, buckets: POL3_NB },
+            crate::gpumuon::MuonShape { name: "wdj".into(), size: POL3_NB * D, rows: 1, cols: D, buckets: POL3_NB },
+            crate::gpumuon::MuonShape { name: "ws".into(), size: POL3_NB * D, rows: 1, cols: D, buckets: POL3_NB },
+            crate::gpumuon::MuonShape { name: "wcc".into(), size: POL3_NB * 6, rows: 1, cols: 6, buckets: POL3_NB },
+            crate::gpumuon::MuonShape { name: "wjc".into(), size: POL3_NB * 6, rows: 1, cols: 6, buckets: POL3_NB },
+        ],
         muon_lr,
         lr0: lr,
         mom: 0.95,
