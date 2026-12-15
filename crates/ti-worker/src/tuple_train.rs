@@ -41,6 +41,7 @@ fn item_from_rec(rec: &[u8]) -> Option<TupItem> {
     Some(TupItem { ids, y: cp.clamp(-3000.0, 3000.0) / 100.0 })
 }
 
+#[derive(Clone)]
 struct TupReader {
     path: String,
     seed: u64,
@@ -295,6 +296,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
     };
     let val_cb = val_rows.clone();
     let out_best = format!("{out}/best_weights.bin");
+    let out_best_cb = out_best.clone();
     let mut best_mse = f64::MAX;
     let mut flat = 0usize;
     let reg_cb = reg.clone();
@@ -307,7 +309,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         if mse < best_mse - 1e-5 {
             best_mse = mse;
             flat = 0;
-            let _ = std::fs::write(&out_best, dump_w(&w));
+            let _ = std::fs::write(&out_best_cb, dump_w(&w));
         } else {
             flat += 1;
             if flat >= 4 {
