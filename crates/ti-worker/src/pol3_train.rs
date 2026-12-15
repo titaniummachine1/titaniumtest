@@ -709,7 +709,7 @@ fn build_graph(qat_s: Option<f32>, lut: Arc<Vec<f32>>) -> (ModelInputsMapper<Pol
         .add_sparse("bucket", (POL3_NB, 1), 1);
     let mapper = ModelInputsMapper::build(
         &inputs,
-        move |r: &PolItem, _step, (((((((((ed, es), odoh), osoh), cheap), flipoh), distoh), jf), target), wt), bucket)| {
+        move |r: &PolItem, _step, ((((((((((ed, es), odoh), osoh), cheap), flipoh), distoh), jf), target), wt), bucket)| {
             let b = Board::from_occ(r.occ0, r.occ1, r.blk, r.turn);
             let mut ids = [0u16; 49];
             titanium::pat3::extract_49_border_d4(b.occ[0], b.occ[1], &mut ids);
@@ -745,7 +745,7 @@ fn build_graph(qat_s: Option<f32>, lut: Arc<Vec<f32>>) -> (ModelInputsMapper<Pol
             wt[0] = r.wt;
         },
     );
-    let defn = ModelDefinition::build(&inputs, move |b, (((((((((ed, es), odoh), osoh), cheap), flipoh), distoh), jf), target), wt), bucket)| {
+    let defn = ModelDefinition::build(&inputs, move |b, ((((((((((ed, es), odoh), osoh), cheap), flipoh), distoh), jf), target), wt), bucket)| {
         macro_rules! qat {
             ($w:expr, $s:expr) => {
                 if qat_s.is_some() {
