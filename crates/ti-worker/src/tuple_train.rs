@@ -66,11 +66,12 @@ impl bullet_trainer::reader::DataReader<TupItem> for TupReader {
             s
         };
         let mut order: Vec<usize> = (0..nblocks).collect();
+        let mut buf: Vec<TupItem> = Vec::with_capacity(BLOCK);
+        let mut rec = [0u8; 48];
+        'pass: loop {
         for i in (1..nblocks).rev() {
             order.swap(i, (next() % (i as u64 + 1)) as usize);
         }
-        let mut buf: Vec<TupItem> = Vec::with_capacity(BLOCK);
-        let mut rec = [0u8; 48];
         for &b in &order {
             buf.clear();
             let start = b * BLOCK;
@@ -90,6 +91,7 @@ impl bullet_trainer::reader::DataReader<TupItem> for TupReader {
                 return;
             }
         }
+        } // 'pass: reshuffle and cycle forever (trainer stops by schedule)
     }
 }
 
