@@ -269,7 +269,7 @@ fn build_graph(qat_s: Option<f32>) -> (ModelInputsMapper<PolItem>, ModelDefiniti
         let es = emb.matmul(src);
         let ed = emb.matmul(dst);
         let clone_l = wc.matmul(ed) + wcc.matmul(cheap) + bc;
-        let inter = (es * ed).reduce_sum_batch();
+        let inter = (es * ed).reduce_sum_rows();
         let jump_l = ws.matmul(es) + wd.matmul(ed) + inter + flipb.matmul(flipoh) + distb.matmul(distoh) + wjc.matmul(cheap) + bj;
         let logit = clone_l * (jf * -1.0 + 1.0) + jump_l * jf;
         let loss = (logit.sigmoid().power_error(target, 2.0) * wt).reduce_sum_batch();
