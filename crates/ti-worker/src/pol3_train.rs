@@ -235,6 +235,10 @@ fn load_rootq_compact(path: &str, tau: f32, max_pos: usize, nn: &titanium::nnue:
         let (pt, ct) = (body[32], body[33]);
         let n = u16::from_le_bytes(body[34..36].try_into().unwrap()) as usize;
         let fallback = p0 == c0 && p1 == c1 && pt == ct;
+        let st = (c0 | c1).count_ones();
+        if st < 5 || st >= 49 {
+            continue;
+        }
         let child = Board::from_occ(c0, c1, 0, ct);
         let dirty = box1((c0 ^ p0) | (c1 ^ p1));
         let mut qlist: Vec<(u16, i32)> = Vec::new();
@@ -459,7 +463,8 @@ fn collect_val_tdat(stem: &str, sidecar: Option<&std::path::Path>, nn: &titanium
         let o0 = u64::from_le_bytes(rec[0..8].try_into().unwrap());
         let o1 = u64::from_le_bytes(rec[8..16].try_into().unwrap());
         let board = Board::from_occ(o0, o1, 0, rec[40]);
-        if row % stride == 0 && best != 0 {
+        let st = (o0 | o1).count_ones();
+        if row % stride == 0 && best != 0 && st >= 5 && st < 49 {
             let pv0 = pv0_string(&board, best);
             let parent = if chains.is_empty() { None } else if in_chain > 0 { prev } else { None };
             let mut items: Vec<PolItem> = Vec::new();
@@ -556,7 +561,8 @@ fn tdat_pass(
                 let m24 = u32::from_le_bytes([rec[45], rec[46], rec[47], 0]);
                 ((m24 & 0xFFF) as u16, None)
             };
-            if best == 0 {
+            let st = (o0 | o1).count_ones();
+            if best == 0 || st < 5 || st >= 49 {
                 continue;
             }
             let board = Board::from_occ(o0, o1, 0, turn);
@@ -976,6 +982,10 @@ pub fn load_rootq_items(path: &str, tau: f32, max_pos: usize) -> Result<Vec<PolI
         let (pt, ct) = (body[32], body[33]);
         let n = u16::from_le_bytes(body[34..36].try_into().unwrap()) as usize;
         let fallback = p0 == c0 && p1 == c1 && pt == ct;
+        let st = (c0 | c1).count_ones();
+        if st < 5 || st >= 49 {
+            continue;
+        }
         let _parent = Board::from_occ(p0, p1, 0, pt);
         let child = Board::from_occ(c0, c1, 0, ct);
         let changed = (c0 ^ p0) | (c1 ^ p1);
@@ -1051,7 +1061,7 @@ pub fn load_tdat_items(stem: &str, max_pos: usize) -> Result<Vec<PolItem>, Strin
     let chains_path = format!("{}.chains", stem.trim_end_matches(".tdat"));
     let mut f = std::fs::File::open(&tdat_path).map_err(|e| format!("{tdat_path}: {e}"))?;
     let total = (f.metadata().map_err(|e| e.to_string())?.len() / 48) as usize;
-    let mut rows: Vec<(u64, u64, u8, u16)> = Vec::with_capacity(total.min(max_pos + 1));
+    let mut rows: Vec<(u64, u64, u8, u16)> = Vec::with_capacity(total.min(max_pos.saturating_add(1)));
     {
         use std::io::Read as _;
         let mut buf = vec![0u8; 48 * 65536];
@@ -1069,7 +1079,7 @@ pub fn load_tdat_items(stem: &str, max_pos: usize) -> Result<Vec<PolItem>, Strin
                 ));
             }
             left -= n;
-            if rows.len() > max_pos + 65536 {
+            if rows.len() > max_pos.saturating_add(65536) {
                 break;
             }
         }
@@ -1088,7 +1098,8 @@ pub fn load_tdat_items(stem: &str, max_pos: usize) -> Result<Vec<PolItem>, Strin
     let mut pos_id = 0u32;
     let mut emit = |idx: usize, parent_idx: Option<usize>, pos_id: u32, items: &mut Vec<PolItem>| {
         let (o0, o1, stm, best) = rows[idx];
-        if best == 0 {
+        let st = (o0 | o1).count_ones();
+        if best == 0 || st < 5 || st >= 49 {
             return;
         }
         let b = Board::from_occ(o0, o1, 0, stm);
@@ -1191,6 +1202,13 @@ pub fn export_tpol9(w: &Pol3W, inv_grid: f32) -> Vec<u8> {
     out
 }
 
+pub(crate) fn resolve_pol3_max_pos(explicit: Option<u64>, experiment: &Option<String>) -> Result<usize, String> {
+    if experiment.is_none() && explicit.is_some() {
+        return Err("standard pol3 trains on the FULL dataset; --max-pos is refused without --experiment NAME + explicit user approval (LAWS A13)".into());
+    }
+    Ok(explicit.map(|v| v as usize).unwrap_or(usize::MAX))
+}
+
 pub fn run(args: &[String]) -> Result<(), String> {
     let f = |n: &str| crate::flag_str(args, n);
     let games_s = f("--games").unwrap_or_default();
@@ -1198,14 +1216,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let out = f("--out").ok_or("--out <dir> required")?;
     let experiment = f("--experiment");
     let qat_mode = args.iter().any(|a| a == "--qat");
-    let max_pos = crate::flag_u64(args, "--max-pos").unwrap_or(200_000) as usize;
+    let max_pos = resolve_pol3_max_pos(crate::flag_u64(args, "--max-pos"), &experiment)?;
     let bs = crate::flag_u64(args, "--bs").unwrap_or(4096) as usize;
     let lr0 = crate::flag_f64(args, "--lr").unwrap_or(2e-3) as f32;
     let seed = crate::flag_u64(args, "--seed").unwrap_or(7);
     let max_epochs = crate::flag_u64(args, "--max-epochs").unwrap_or(if qat_mode { 3 } else { 40 }) as usize;
-    if experiment.is_none() && max_pos < 1_000_000 {
-        return Err(format!("standard pol3 needs --max-pos >= 1000000 (got {max_pos}); pass --experiment NAME for smoke runs"));
-    }
     if experiment.is_some() && !out.contains("experiments/") && !out.contains("experiments\\") {
         return Err(format!("--experiment output must be under an experiments/ folder (got {out})"));
     }
@@ -1503,4 +1518,20 @@ pub fn run(args: &[String]) -> Result<(), String> {
         std::fs::write(format!("{p}.prov"), prov).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_pol3_max_pos;
+
+    #[test]
+    fn pol3_standard_path_uses_full_dataset_and_refuses_max_pos() {
+        assert_eq!(resolve_pol3_max_pos(None, &None).unwrap(), usize::MAX);
+        let err = resolve_pol3_max_pos(Some(1_000_000), &None).unwrap_err();
+        assert!(err.contains("--max-pos"), "got: {err}");
+        assert_eq!(
+            resolve_pol3_max_pos(Some(1000), &Some("smoke".into())).unwrap(),
+            1000
+        );
+    }
 }

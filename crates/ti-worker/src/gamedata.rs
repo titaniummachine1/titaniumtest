@@ -4421,10 +4421,11 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
     let limit = crate::flag_u64(args, "--limit").unwrap_or(5_000_000) as usize;
     let disagree_mode = crate::flag_str(args, "--disagree").unwrap_or_else(|| "static".into());
     let min_disagree = crate::flag_str(args, "--min-disagree").and_then(|v| v.parse::<f32>().ok()).unwrap_or(0.0);
-    let min_stones = crate::flag_u64(args, "--min-stones").unwrap_or(0) as u32;
+    let min_stones = crate::flag_u64(args, "--min-stones").unwrap_or(5).max(5) as u32;
     let include_ltc = crate::has_flag(args, "--include-ltc");
     let threads = crate::flag_u64(args, "--threads").unwrap_or(6).max(1) as usize;
     let tier_first = crate::has_flag(args, "--tier-first");
+    let global_sort = crate::has_flag(args, "--global-sort");
     let excl_spec = crate::flag_str(args, "--exclude").unwrap_or_default();
     let tdat = |s: &str| if s.ends_with(".tdat") { s.to_string() } else { format!("{s}.tdat") };
     let r = || -> Result<String, String> {
@@ -4554,7 +4555,7 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
                     continue;
                 }
                 let st_cnt = (rec.occ0 | rec.occ1).count_ones();
-                if st_cnt < min_stones {
+                if st_cnt < min_stones || st_cnt >= 49 {
                     continue;
                 }
                 let (cm, co) = d4_canon_me_opp(rec.occ0, rec.occ1, rec.stm);
@@ -4704,19 +4705,35 @@ pub fn run_queue_relabel(args: &[String]) -> ExitCode {
             pooled.retain(|a| a.disagree >= min_disagree);
         }
         let n_d4 = pooled.len();
+        eprintln!(
+            "queue-relabel: ordering by {} (skipping stones<{min_stones} and empties==0)",
+            if tier_first {
+                "tier -> empties asc -> WDL disagreement desc"
+            } else if global_sort {
+                "global WDL disagreement desc"
+            } else {
+                "empties asc (1..44) then WDL disagreement desc"
+            }
+        );
         let cmp_q = |a: &Agg, b: &Agg| {
-            // D1994: WDL gap first (poison + real disagreement), raw cp gap breaks
-            // WDL ties, tier last. In --disagree outcome mode wdl is 0 for all rows
-            // so the order is unchanged from the legacy raw-gap sort.
+            // Order by empties ascending (1 empty -> opening = descending `ply` = stones - 4),
+            // and within each piece-count bucket sort by WDL gap descending (then raw cp gap, tier).
             if tier_first {
                 a.tier.cmp(&b.tier).then_with(|| {
-                    b.wdl
-                        .total_cmp(&a.wdl)
+                    b.ply
+                        .cmp(&a.ply)
+                        .then_with(|| b.wdl.total_cmp(&a.wdl))
                         .then_with(|| b.disagree.total_cmp(&a.disagree))
                 })
-            } else {
+            } else if global_sort {
                 b.wdl
                     .total_cmp(&a.wdl)
+                    .then_with(|| b.disagree.total_cmp(&a.disagree))
+                    .then_with(|| a.tier.cmp(&b.tier))
+            } else {
+                b.ply
+                    .cmp(&a.ply)
+                    .then_with(|| b.wdl.total_cmp(&a.wdl))
                     .then_with(|| b.disagree.total_cmp(&a.disagree))
                     .then_with(|| a.tier.cmp(&b.tier))
             }

@@ -42,6 +42,10 @@ fn mode_for(d4: bool, holdout: Option<usize>, r: &Rec, step_batches: usize) -> u
 }
 
 fn row_weight(r: &Rec, wsum_clip: f32, lw: Option<crate::targets::Rw>) -> f32 {
+    let stones = (r.occ0 | r.occ1).count_ones();
+    if stones < 5 || stones >= 49 {
+        return 0.0;
+    }
     let wv = if wsum_clip > 0.0 {
         r.wsum.clamp(0.0, wsum_clip)
     } else {
