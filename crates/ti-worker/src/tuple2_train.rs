@@ -332,6 +332,18 @@ pub fn run(args: &[String]) -> Result<(), String> {
     if experiment.is_none() && max_pos < 40_000_000 {
         return Err(format!("standard tuple22 needs --max-pos >= 40000000 (got {max_pos}); pass --experiment NAME for smoke runs"));
     }
+    // LAWS D38/D39 machine guards: canonical corpus allowlist + no invented epoch caps.
+    let _base = std::path::Path::new(&tdat).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if experiment.is_none() && _base != "phoenix_55m_train.tdat" && _base != "train_v20.tdat" {
+        return Err(format!("standard tuple22 corpus must be canonical phoenix_55m_train.tdat (LAWS D38; got {_base}); pass --experiment NAME for smoke runs"));
+    }
+    if experiment.is_none() {
+        if let Some(me) = crate::flag_u64(args, "--max-epochs") {
+            if me < 1000 {
+                return Err(format!("--max-epochs {me} < 1000 refused (LAWS C15/D39: saturation stops training, no invented caps); pass --experiment NAME for smoke runs"));
+            }
+        }
+    }
     if experiment.is_some() && !out.contains("experiments/") && !out.contains("experiments\\") {
         return Err(format!("--experiment output must be under an experiments/ folder (got {out})"));
     }
@@ -355,6 +367,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         load_graph(&mut weights, &w0);
         println!("[tuple22] init weights from {ip}");
     }
+    { let iw = extract(&weights); let (m0, a0, s0) = val_metrics(&iw, &val_rows); println!("[tuple22] init val mse {m0:.4} mae {a0:.0}cp sign {s0:.3}"); }
     let reg = crate::gpusf::SfReg::<_>::default();
     let params = crate::gpumuon::MuonSfParams {
         sf: crate::gpusf::SfParams { reg: reg.clone(), ..Default::default() },
@@ -386,6 +399,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let w = extract(&avg);
         let (mse, mae, sgn) = val_metrics(&w, &val_cb);
         println!("[tuple22] sb {} val mse {mse:.4} mae {mae:.0}cp sign {sgn:.3}", step.superbatch());
+        if step.superbatch() == 1 && sgn < 0.55 { eprintln!("[tuple22] WARNING sb1 sign {sgn:.3} < 0.55 - layout/target sanity check recommended"); }
         if mse < best_mse - 1e-5 {
             best_mse = mse;
             flat = 0;

@@ -260,7 +260,19 @@ pub fn run(args: &[String]) -> Result<(), String> {
     let lr0 = crate::flag_f64(args, "--lr").unwrap_or(2e-3) as f32;
     let muon_lr0 = crate::flag_f64(args, "--muon-lr").unwrap_or(2e-3) as f32;
     let seed = crate::flag_u64(args, "--seed").unwrap_or(7);
-    let max_epochs = crate::flag_u64(args, "--max-epochs").unwrap_or(8) as usize;
+    let max_epochs = crate::flag_u64(args, "--max-epochs").unwrap_or(1000) as usize; // LAWS C15: no epoch cap; saturation (flat>=4) stops the run
+    // LAWS D38/D39 machine guards: canonical corpus allowlist + no invented epoch caps.
+    let _base = std::path::Path::new(&tdat).file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if experiment.is_none() && _base != "phoenix_55m_train.tdat" && _base != "train_v20.tdat" {
+        return Err(format!("standard tuple32 corpus must be canonical phoenix_55m_train.tdat (LAWS D38; got {_base}); pass --experiment NAME for smoke runs"));
+    }
+    if experiment.is_none() {
+        if let Some(me) = crate::flag_u64(args, "--max-epochs") {
+            if me < 1000 {
+                return Err(format!("--max-epochs {me} < 1000 refused (LAWS C15/D39: saturation stops training, no invented caps); pass --experiment NAME for smoke runs"));
+            }
+        }
+    }
 
     let total_rows = (std::fs::metadata(&tdat).map_err(|e| e.to_string())?.len() / 48) as usize;
     let take = max_pos.min(total_rows);
@@ -276,6 +288,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         load_graph(&mut weights, &w0);
         println!("[tuple32] init weights from {ip}");
     }
+    { let iw = extract(&weights, hidden); let (m0, a0, s0) = val_metrics(&iw, &val_rows); println!("[tuple32] init val mse {m0:.4} mae {a0:.0}cp sign {s0:.3}"); }
     let reg = crate::gpusf::SfReg::<_>::default();
     let params = crate::gpumuon::MuonSfParams {
         sf: crate::gpusf::SfParams { reg: reg.clone(), ..Default::default() },
@@ -307,6 +320,7 @@ pub fn run(args: &[String]) -> Result<(), String> {
         let w = extract(&avg, hidden);
         let (mse, mae, sgn) = val_metrics(&w, &val_cb);
         println!("[tuple32] sb {} val mse {mse:.4} mae {mae:.0}cp sign {sgn:.3}", step.superbatch());
+        if step.superbatch() == 1 && sgn < 0.55 { eprintln!("[tuple32] WARNING sb1 sign {sgn:.3} < 0.55 - layout/target sanity check recommended"); }
         if mse < best_mse - 1e-5 {
             best_mse = mse;
             flat = 0;
